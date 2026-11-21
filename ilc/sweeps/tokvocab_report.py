@@ -414,7 +414,9 @@ def main():
               "run differed by ~1e-4 nats/token (lr-variations task); differences of that order are noise.",
               "- Per-module activation RMS in `norms.jsonl` pools padded positions too (sp1024/sp16384 batches carry "
               "padding); weight and gradient norms are unaffected.",
-              "- The sp4096 1x, LR 3e-3, WD 0.1 run is the course default recipe on unchanged data."]
+              "- The sp4096 1x, LR 3e-3, WD 0.1 run is the course default recipe on unchanged data. For reference, the "
+              "lr-variations task trained the same model with linear decay at LR 3e-3 and WD 0.1 but longer warmup: "
+              "2.9208 (10% warmup), 2.9170 (20%), 2.9283 (50%) nats/token."]
     lines += resume_lines(events)
     if len(commits) > 1:
         lines += ["", f"Runs span {len(commits)} commits: {', '.join(commits)}."]
