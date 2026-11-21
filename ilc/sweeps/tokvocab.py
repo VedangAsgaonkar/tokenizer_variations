@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from ilc import queue as q
-from ilc.submit import (A100_HOLD8, A100_IL, A100_LO, BASE, CPU_FURIOSA, DS42, ROOT, TOKENIZERS, data_dir,
+from ilc.submit import (A100_HOLD8, A100_IL, A100_LO, BASE, CPU_RAMBO, DS42, ROOT, TOKENIZERS, data_dir,
                         run_args, submit_target, submit_worker)
 from model_config import depth_model_config
 
@@ -81,7 +81,7 @@ def status():
 
 def build_args():
     return dict(base_dir=BASE, out_root=f"{ROOT}/data", models={str(v): m for v, m in MODELS.items()},
-                source_model=MODELS[4096], train_rows=TRAIN_ROWS, data_seed=42, workers=60, chunk=10_000,
+                source_model=MODELS[4096], train_rows=TRAIN_ROWS, data_seed=42, workers=30, chunk=10_000,
                 check_prefix_dir=DS42)
 
 
@@ -111,7 +111,7 @@ def main():
     elif args.action == "status":
         status()
     elif args.action in ("build", "build-dry"):
-        job = submit_target(EXPT, "retokenize", "ilc.retokenize:run", build_args(), CPU_FURIOSA,
+        job = submit_target(EXPT, "retokenize", "ilc.retokenize:run", build_args(), CPU_RAMBO,
                             dry_run=args.action == "build-dry")
         if job is not None:
             print("retokenize", job.id, job.run_id, job.log, flush=True)

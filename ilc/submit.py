@@ -25,8 +25,8 @@ A100_LO = Resources(
 
 A100_IL = dataclasses.replace(A100_LO, qos="il", time="7-00:00:00")
 A100_HOLD8 = dataclasses.replace(A100_IL, gpus="a100:8", cpus_per_task=16)
-CPU_FURIOSA = dataclasses.replace(A100_LO, partition="il-cpu", qos="il-cpu", time="1-00:00:00", gpus="0",
-                                  cpus_per_task=64, mem="192G", constraint=None, nodelist="furiosa", exclude=None)
+CPU_RAMBO = dataclasses.replace(A100_LO, partition="il-cpu", qos="il-cpu", time="1-00:00:00", gpus="0",
+                                  cpus_per_task=32, mem="192G", constraint=None, nodelist="rambo", exclude=None)
 
 ROOT = "~/scratch/assignments/tokenizer_variations"
 DATA = f"{ROOT}/data"
