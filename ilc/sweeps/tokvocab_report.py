@@ -15,6 +15,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
 
+from experiments.a6_generalization.analysis import power_law as saturating_power_law
+from experiments.a6_generalization.analysis import predict as predict_power_law
 from ilc.sweeps import tokvocab as tv
 
 REPO = Path(__file__).resolve().parents[2]
@@ -107,6 +109,8 @@ def fits(rows):
             val_rows = len(val_offsets) - 1
             scale = (int(val_offsets[-1]) - val_rows) / (val_bytes * math.log(2))
             f["train_tokens"] = int(offsets[tv.rows(mult)])
+            row_bytes = np.load(root / "train" / "row_bytes.npy", mmap_mode="r")
+            f["train_bytes"] = int(np.asarray(row_bytes[:tv.rows(mult)], dtype=np.int64).sum())
             if done:
                 d = done[0]["data"]
                 assert d["train_tokens"] == f["train_tokens"] and d["val_bytes"] == val_bytes
@@ -114,6 +118,105 @@ def fits(rows):
                      opt_loss=f["opt"] / scale if "opt" in f and scale else None)
             table.append(f)
     return table
+
+
+SUMMARIES = (("opt", "nine-run fit L*"), ("opt_drop", "worst-run-dropped fit L*"), ("best", "best grid run"))
+
+
+def scaling_fits(table):
+    out = []
+    for vocab in tv.VOCABS:
+        cells = sorted((f for f in table if f["vocab"] == vocab), key=lambda f: f["mult"])
+        for key, label in SUMMARIES:
+            pts = [(f["train_bytes"] / 1e9, f[key]) for f in cells if f.get(key) is not None]
+            if len(pts) < 3:
+                continue
+            d, loss = (np.array(v) for v in zip(*pts))
+            slope, intercept = np.polyfit(np.log(d), np.log(loss), 1)
+            pure = dict(alpha=-slope, amplitude=math.exp(intercept))
+            pure["rms"] = float(np.sqrt(np.mean((pure["amplitude"] * d ** -pure["alpha"] - loss) ** 2)))
+            local = [-(math.log(loss[k + 1]) - math.log(loss[k])) / (math.log(d[k + 1]) - math.log(d[k]))
+                     for k in range(len(d) - 1)]
+            try:
+                sat = saturating_power_law(d, loss)
+                sat["rms"] = float(np.sqrt(np.mean((predict_power_law(sat, d) - loss) ** 2)))
+            except ValueError as e:
+                sat = dict(error=str(e))
+            loo = []
+            for k in range(len(d)):
+                keep = np.arange(len(d)) != k
+                try:
+                    loo.append(saturating_power_law(d[keep], loss[keep])["offset"])
+                except ValueError:
+                    loo.append(None)
+            sat["leave_one_out_offsets"] = loo
+            out.append(dict(vocab=vocab, key=key, label=label, d=d.tolist(), loss=loss.tolist(), pure=pure,
+                            local=local, saturating=sat))
+    return out
+
+
+def plot_scaling(scaling, out):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4), facecolor=INK["surface"])
+    primary = [s for s in scaling if s["key"] == "opt"]
+    for ax, form in zip(axes, ("pure", "saturating")):
+        ends = []
+        for s in primary:
+            color = VOCAB_COLOR[s["vocab"]]
+            d = np.array(s["d"])
+            grid = np.linspace(d.min() * 0.9, d.max() * 1.05, 200)
+            fit = s[form]
+            if form == "pure":
+                curve = fit["amplitude"] * grid ** -fit["alpha"]
+                text = f"sp{s['vocab']}: α={fit['alpha']:.3f}"
+            elif "offset" in fit:
+                curve = predict_power_law(fit, grid)
+                text = f"sp{s['vocab']}: E={fit['offset']:.3f}, α={fit['exponent']:.2f}"
+            else:
+                curve, text = None, f"sp{s['vocab']}: no fit"
+            if curve is not None:
+                ax.plot(grid, curve, color=color, linewidth=2, label=text)
+            ax.plot(d, s["loss"], linestyle="none", marker="o", markersize=8, color=color,
+                    markeredgecolor=INK["surface"], markeredgewidth=1.5)
+        ax.set_xlabel("training text (GB of UTF-8; 0.5x, 1x, 2x, 4x)")
+        ax.set_ylabel("fitted optimal val bits per byte")
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
+        style(ax)
+    axes[0].set_title("L* = A·D^(−α)  (log-linear least squares)", fontsize=9)
+    axes[1].set_title("L* = E + A·D^(−α)  (4 points, 3 parameters: E weakly identified)", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out / "scaling.png", dpi=150)
+    plt.close(fig)
+
+
+def scaling_lines(scaling):
+    lines = ["## Power laws in training data", "",
+             "L* is the nine-run fitted optimum per (tokenizer, data) cell from the table above; D is training text in "
+             "GB of UTF-8 (identical for all tokenizers: 0.5x/1x/2x/4x = "
+             + ", ".join(f"{d:.2f}" for d in scaling[0]["d"]) + " GB). The exponent α does not depend on whether D "
+             "is counted in bytes, rows or tokens (those differ by a constant factor per tokenizer); only A does. "
+             "Local slope = −Δlog L*/Δlog D between consecutive sizes; a pure power law has a constant local slope, "
+             "a slope that falls with D means the curve is flattening toward a floor.", "",
+             "| tokenizer | pure: α | pure: A (bpb at 1 GB) | pure: fit rms | local slope 0.5→1x, 1→2x, 2→4x | "
+             "floor: E | floor: A | floor: α | floor: fit rms | E with 0.5x, 1x, 2x, 4x left out |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for s in (s for s in scaling if s["key"] == "opt"):
+        p, f = s["pure"], s["saturating"]
+        floor = (f"{f['offset']:.4f} | {f['amplitude']:.4f} | {f['exponent']:.3f} | {f['rms']:.5f}" if "offset" in f
+                 else f"— | — | — | {f.get('error', '')}")
+        floor += " | " + ", ".join(fmt(v, 3) for v in f["leave_one_out_offsets"])
+        lines.append(f"| sp{s['vocab']} | {p['alpha']:.4f} | {p['amplitude']:.4f} | {p['rms']:.5f} | "
+                     + ", ".join(f"{v:.4f}" for v in s["local"]) + f" | {floor} |")
+    lines += ["", "Same pure power law on the other two summaries of each cell (robustness of α to how the optimum "
+              "is read off the grid):", "",
+              "| tokenizer | " + " | ".join(f"α ({label})" for _, label in SUMMARIES) + " |",
+              "|---|" + "---|" * len(SUMMARIES)]
+    for vocab in tv.VOCABS:
+        alphas = {s["key"]: s["pure"]["alpha"] for s in scaling if s["vocab"] == vocab}
+        lines.append(f"| sp{vocab} | " + " | ".join(fmt(alphas.get(k)) for k, _ in SUMMARIES) + " |")
+    lines += ["", "With four sizes spanning 8x in data, the floor E is constrained only by curvature across three "
+              "intervals and moves a lot with small changes in any one point; treat E and the floor-model α as "
+              "descriptive, not as an extrapolatable asymptote.", "", "![scaling](scaling.png)", ""]
+    return lines
 
 
 def fmt(value, digits=4):
@@ -339,6 +442,10 @@ def main():
     plot_hparams(table, out)
     plot_grids(rows, table, out)
     plot_curves(rows, out)
+    scaling = scaling_fits(table)
+    if scaling:
+        plot_scaling(scaling, out)
+        (out / "scaling.json").write_text(json.dumps(scaling, indent=1) + "\n")
     run_fields = ["name", "vocab", "mult", "lr", "wd", "complete", "loss", "bpb", "train_tokens", "node", "gpu",
                   "commit", "job_id", "run_id", "run_dir"]
     write_csv(out / "runs.csv", [dict(r, train_tokens=r.get("data", {}).get("train_tokens"),
@@ -414,7 +521,10 @@ def main():
         lines.append(f"| sp{f['vocab']} | {f['mult']:g}x | ({fmt_g(d.get('dropped_lr'))}, {fmt_g(d.get('dropped_wd'))}, "
                      f"{fmt(d.get('dropped'))}) | {fmt(d.get('opt'))} | {fmt_g(d.get('lr'))} | {fmt_g(d.get('wd'))} | "
                      f"{fmt(d.get('rms'), 5)} | {d.get('flag', '')} |")
-    lines += ["", "![optimal bpb](optimal_bpb.png)", "", "![optimal hyperparameters](optimal_hparams.png)", "",
+    lines += ["", "![optimal bpb](optimal_bpb.png)", "", "![optimal hyperparameters](optimal_hparams.png)", ""]
+    if scaling:
+        lines += scaling_lines(scaling)
+    lines += [
               "## All runs (final val bits per byte; nats/token in parentheses)", ""]
     for vocab in tv.VOCABS:
         lines += [f"### sp{vocab}", "", "| data | LR | " + " | ".join(f"WD {w:g}" for w in tv.WDS) + " |",
