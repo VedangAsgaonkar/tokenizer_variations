@@ -15,6 +15,7 @@ import numpy as np
 
 from ilc.sweeps import tokdepth as td
 from ilc.sweeps import tokvocab as tv
+from ilc.sweeps import tokvocab_report as tvr
 from ilc.sweeps.tokvocab_report import (INK, SEQ, VOCAB_COLOR, X_RANGE, Y_RANGE, fit_cell, fmt, fmt_g, git,
                                         loglog_slope, place_end_labels, predict_power_law, read_jsonl,
                                         saturating_power_law, style, write_csv)
@@ -275,6 +276,140 @@ def scaling_table(sc, label):
     return [f"**N = {label}**", ""] + lines + [""]
 
 
+EXPONENTS = np.geomspace(0.01, 3.0, 300)
+
+
+def joint_points(depth_table, data_table, key, param_key):
+    out = {}
+    for vocab in td.VOCABS:
+        pts = []
+        d1 = next(f["train_bytes"] for f in data_table if f["vocab"] == vocab and f["mult"] == td.MULT) / 1e9
+        for f in depth_table:
+            if f["vocab"] == vocab and f.get(key) is not None:
+                pts.append((f[param_key] / 1e6, d1, f[key], f"d{f['depth']} 1x"))
+        n8 = next(f[param_key] for f in depth_table if f["vocab"] == vocab and f["depth"] == 8) / 1e6
+        for f in data_table:
+            if f["vocab"] == vocab and f["mult"] != td.MULT and f.get(key) is not None:
+                pts.append((n8, f["train_bytes"] / 1e9, f[key], f"d8 {f['mult']:g}x"))
+        out[vocab] = pts
+    return out
+
+
+def additive_fit(n, d, loss):
+    best = None
+    pn = n[None, :] ** -EXPONENTS[:, None]
+    pd = d[None, :] ** -EXPONENTS[:, None]
+    for i, alpha in enumerate(EXPONENTS):
+        design = np.stack([np.ones((len(EXPONENTS), len(n))), np.broadcast_to(pn[i], pd.shape), pd], -1)
+        gram = np.einsum("bki,bkj->bij", design, design)
+        rhs = np.einsum("bki,k->bi", design, loss)
+        try:
+            coef = np.linalg.solve(gram, rhs[..., None])[..., 0]
+        except np.linalg.LinAlgError:
+            continue
+        ok = (coef[:, 0] >= 0) & (coef[:, 1] >= 0) & (coef[:, 2] >= 0) & (coef[:, 0] <= loss.min())
+        if not ok.any():
+            continue
+        err = np.mean((np.einsum("bki,bi->bk", design, coef) - loss) ** 2, axis=1)
+        err[~ok] = np.inf
+        j = int(np.argmin(err))
+        if best is None or err[j] < best[0]:
+            best = (float(err[j]), dict(E=float(coef[j, 0]), A=float(coef[j, 1]), alpha=float(alpha),
+                                        B=float(coef[j, 2]), beta=float(EXPONENTS[j])))
+    if best is None:
+        return None
+    fit = best[1]
+    fit["rms"] = math.sqrt(best[0])
+    fit["at_exponent_bound"] = bool(min(fit["alpha"], fit["beta"]) <= EXPONENTS[0] * 1.01
+                                    or max(fit["alpha"], fit["beta"]) >= EXPONENTS[-1] * 0.99)
+    return fit
+
+
+def additive_predict(fit, n, d):
+    return fit["E"] + fit["A"] * np.asarray(n) ** -fit["alpha"] + fit["B"] * np.asarray(d) ** -fit["beta"]
+
+
+def multiplicative_fit(n, d, loss):
+    design = np.stack([np.ones_like(n), np.log(n), np.log(d)], 1)
+    coef, *_ = np.linalg.lstsq(design, np.log(loss), rcond=None)
+    fit = dict(C=float(math.exp(coef[0])), a=float(-coef[1]), b=float(-coef[2]))
+    fit["rms"] = float(np.sqrt(np.mean((fit["C"] * n ** -fit["a"] * d ** -fit["b"] - loss) ** 2)))
+    return fit
+
+
+def joint_fits(points):
+    out = []
+    for vocab, pts in points.items():
+        n, d, loss = (np.array([p[k] for p in pts]) for k in range(3))
+        fit = additive_fit(n, d, loss)
+        loo = []
+        for k in range(len(pts)):
+            keep = np.arange(len(pts)) != k
+            f = additive_fit(n[keep], d[keep], loss[keep])
+            loo.append(None if f is None else {key: f[key] for key in ("E", "alpha", "beta")})
+        out.append(dict(vocab=vocab, points=[list(p) for p in pts], additive=fit, leave_one_out=loo,
+                        multiplicative=multiplicative_fit(n, d, loss)))
+    return out
+
+
+def plot_joint(joint, out):
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.2), facecolor=INK["surface"])
+    for j in joint:
+        fit, color = j["additive"], VOCAB_COLOR[j["vocab"]]
+        if fit is None:
+            continue
+        depth_pts = [p for p in j["points"] if p[3].endswith(" 1x")]
+        data_pts = [p for p in j["points"] if p[3].startswith("d8")]
+        d1 = depth_pts[0][1]
+        n8 = data_pts[0][0]
+        ns = np.linspace(min(p[0] for p in depth_pts) * 0.85, max(p[0] for p in depth_pts) * 1.08, 200)
+        axes[0].plot(ns, additive_predict(fit, ns, d1), color=color, linewidth=2, label=f"sp{j['vocab']}")
+        axes[0].plot([p[0] for p in depth_pts], [p[2] for p in depth_pts], "o", color=color, markersize=8,
+                     markeredgecolor=INK["surface"], markeredgewidth=1.5)
+        ds = np.linspace(min(p[1] for p in data_pts) * 0.9, max(p[1] for p in data_pts) * 1.05, 200)
+        axes[1].plot(ds, additive_predict(fit, n8, ds), color=color, linewidth=2, label=f"sp{j['vocab']}")
+        axes[1].plot([p[1] for p in data_pts], [p[2] for p in data_pts], "o", color=color, markersize=8,
+                     markeredgecolor=INK["surface"], markeredgewidth=1.5)
+    axes[0].set_xlabel("non-embedding parameters (M), at 1x data")
+    axes[1].set_xlabel("training text (GB of UTF-8), at d8")
+    for ax, title in zip(axes, ("Joint fit L = E + A·N^(−α) + B·D^(−β): slice at 1x data",
+                                "Same joint fit: slice at d8")):
+        ax.set_ylabel("fitted optimal val bits per byte")
+        ax.set_title(title, fontsize=9)
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
+        style(ax)
+    fig.tight_layout()
+    fig.savefig(out / "joint_fit.png", dpi=150)
+    plt.close(fig)
+
+
+def joint_lines(joint, joint_total):
+    lines = ["## Joint fit in parameters and data", "",
+             "Per tokenizer, eight cells: d4–d8 at 1x data (depth sweep) and d8 at 0.5x, 2x, 4x (data sweep), each the "
+             "nine-run fitted optimum L* in bits per byte. N = millions of parameters, D = GB of training text "
+             "(identical across tokenizers; counting D in tokens changes only B). Additive (Chinchilla) form "
+             "L = E + A·N^(−α) + B·D^(−β): grid over (α, β) in [0.01, 3], least squares for (E, A, B) with E, A, B ≥ 0 "
+             "and E ≤ min L; five parameters on eight points (3 residual degrees of freedom). The cells form an L "
+             "(no cell varies N and D together), so additivity is assumed, not tested, and E trades off against α "
+             "and β. Multiplicative form L = C·N^(−a)·D^(−b): least squares on log L.", ""]
+    for label, rows in (("non-embedding parameters", joint), ("total parameters", joint_total)):
+        lines += [f"**N = {label}**", "",
+                  "| tokenizer | E | A | α | B | β | fit rms | leave-one-out range: E / α / β | "
+                  "multiplicative: C, a, b | mult. fit rms |", "|---|---|---|---|---|---|---|---|---|---|"]
+        for j in rows:
+            f, m = j["additive"], j["multiplicative"]
+            loo = [x for x in j["leave_one_out"] if x]
+            rng = " / ".join(f"{min(x[k] for x in loo):.3g}–{max(x[k] for x in loo):.3g}" for k in ("E", "alpha", "beta")) \
+                if loo else "—"
+            add = (f"{f['E']:.4f} | {f['A']:.4f} | {f['alpha']:.3f} | {f['B']:.4f} | {f['beta']:.3f} | {f['rms']:.5f}"
+                   + (" (exponent at grid bound)" if f["at_exponent_bound"] else "")) if f else "— | — | — | — | — | —"
+            lines.append(f"| sp{j['vocab']} | {add} | {rng} | {m['C']:.4f}, {m['a']:.4f}, {m['b']:.4f} | "
+                         f"{m['rms']:.5f} |")
+        lines.append("")
+    lines += ["![joint fit](joint_fit.png)", ""]
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
@@ -289,6 +424,11 @@ def main():
     sc_nonemb = scaling(table, "opt", "nonemb_params")
     sc_total = scaling(table, "opt", "total_params")
     hs = hparam_scaling(table, "nonemb_params")
+    data_table = tvr.fits(tvr.load())
+    joint = joint_fits(joint_points(table, data_table, "opt", "nonemb_params"))
+    joint_total = joint_fits(joint_points(table, data_table, "opt", "total_params"))
+    plot_joint(joint, out)
+    (out / "joint_fit.json").write_text(json.dumps(dict(nonemb=joint, total=joint_total), indent=1) + "\n")
     if sc_nonemb:
         plot_loss_scaling(sc_nonemb, sc_total, out)
     if hs:
@@ -372,6 +512,7 @@ def main():
                          + ", ".join(f"{v['lr']:.2e}" for v in s["values"]) + " | "
                          + ", ".join(f"{v['wd']:.3f}" for v in s["values"]) + " |")
         lines += ["", "![hyperparameters vs params](hparams_vs_params.png)", ""]
+    lines += joint_lines(joint, joint_total)
     lines += ["## All runs (final val bits per byte; nats/token in parentheses)", ""]
     for vocab in td.VOCABS:
         lines += [f"### sp{vocab}", "", "| depth | LR | " + " | ".join(f"WD {w:g}" for w in td.WDS) + " |",
