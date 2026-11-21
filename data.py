@@ -278,7 +278,74 @@ class PreprocessedTokenDataset:
         return shuffled
 
 
+OFFSETS_FILE = "offsets.npy"
+ROW_BYTES_FILE = "row_bytes.npy"
+
+
+class RaggedTokenDataset:
+    def __init__(self, path, sequence_limit=None):
+        self.path = Path(path)
+        self.metadata = json.loads((self.path / METADATA_FILE).read_text())
+        self.dtype = np.dtype(self.metadata["dtype"])
+        self.data_seed = self.metadata.get("data_seed")
+        self.total_sequences = int(self.metadata["num_sequences"])
+        self.seq_len = int(self.metadata["seq_len"])
+        self.pad_multiple = int(self.metadata["pad_multiple"])
+        self.pad_id = int(self.metadata["pad_id"])
+        self.num_sequences = self.total_sequences if sequence_limit is None else int(sequence_limit)
+        if self.num_sequences <= 0 or self.num_sequences > self.total_sequences:
+            raise ValueError(f"sequence_limit={self.num_sequences} is invalid for {self.total_sequences} rows.")
+        self.offsets = np.load(self.path / OFFSETS_FILE, mmap_mode="r")
+        self.tokens = np.memmap(self.path / TOKEN_FILE, dtype=self.dtype, mode="r",
+                                shape=(int(self.offsets[-1]),))
+
+    def __len__(self):
+        return self.num_sequences
+
+    def num_tokens(self, rows=None):
+        return int(self.offsets[self.num_sequences if rows is None else rows])
+
+    def padded(self, start, stop):
+        offsets = np.asarray(self.offsets[start:stop + 1], dtype=np.int64)
+        lengths = np.diff(offsets)
+        width = min(self.seq_len, -(-int(lengths.max()) // self.pad_multiple) * self.pad_multiple)
+        flat = np.asarray(self.tokens[offsets[0]:offsets[-1]])
+        out = np.full((len(lengths), width), self.pad_id, dtype=self.dtype)
+        for k, (a, n) in enumerate(zip(offsets[:-1] - offsets[0], lengths)):
+            out[k, :n] = flat[a:a + n]
+        return out
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self.num_sequences)
+            if step != 1:
+                raise ValueError("RaggedTokenDataset only supports contiguous slices.")
+            return {"input_ids": self.padded(start, stop)}
+        if idx < 0:
+            idx += self.num_sequences
+        if idx < 0 or idx >= self.num_sequences:
+            raise IndexError(idx)
+        return {"input_ids": np.asarray(self.tokens[int(self.offsets[idx]):int(self.offsets[idx + 1])])}
+
+    def select(self, indices):
+        length = _prefix_length(indices)
+        if length is None or length <= 0 or length > self.num_sequences:
+            raise ValueError("RaggedTokenDataset only supports exact prefix selection.")
+        selected = object.__new__(type(self))
+        selected.__dict__ = self.__dict__.copy()
+        selected.num_sequences = length
+        return selected
+
+    def shuffle(self, seed=None):
+        if seed is None or seed == self.data_seed:
+            return self
+        raise ValueError(f"RaggedTokenDataset was built with data_seed={self.data_seed}; cannot reshuffle to {seed}.")
+
+
 def load_preprocessed_token_dataset(path, sequence_limit=None):
+    metadata_path = Path(path) / METADATA_FILE
+    if metadata_path.exists() and json.loads(metadata_path.read_text()).get("format") == "ragged":
+        return RaggedTokenDataset(path, sequence_limit=sequence_limit)
     return PreprocessedTokenDataset(path, sequence_limit=sequence_limit)
 
 

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 import time
 from uuid import uuid4
@@ -81,6 +82,8 @@ class TrainConfig:
     perturb_one_token: bool = False
     wandb_tags: tuple[str, ...] = field(default_factory=tuple)
     wandb_online: bool = True
+    local_metrics: bool = False
+    pad_token_id: int | None = None
     force_run: bool = False
     data_seed: int | None = DEFAULT_DATA_SEED
     model_seed: int | None = 42
@@ -288,7 +291,7 @@ def build_model(config, device):
     return model.to(device=device, dtype=dtype)
 
 
-def causal_lm_loss(logits, input_ids):
+def causal_lm_loss(logits, input_ids, pad_token_id=None):
     """Mean next-token negative log-likelihood for causal language modeling."""
     shift_logits = logits[..., :-1, :].contiguous().float()
     shift_labels = input_ids[..., 1:].contiguous()
@@ -297,17 +300,28 @@ def causal_lm_loss(logits, input_ids):
         dim=-1,
         index=shift_labels.unsqueeze(-1),
     ).squeeze(-1)
-    return -target_log_probs.mean()
+    if pad_token_id is None:
+        return -target_log_probs.mean()
+    mask = shift_labels != pad_token_id
+    return -(target_log_probs * mask).sum() / mask.sum()
+
+
+def next_token_count(input_ids, pad_token_id=None):
+    labels = input_ids[..., 1:]
+    if pad_token_id is None:
+        return labels.numel()
+    return int((labels != pad_token_id).sum().item())
 
 
 class CausalLMTrainingLoss(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, pad_token_id=None):
         super().__init__()
         self.model = model
+        self.pad_token_id = pad_token_id
 
     def forward(self, input_ids):
         logits = self.model(input_ids=input_ids)
-        loss = causal_lm_loss(logits, input_ids)
+        loss = causal_lm_loss(logits, input_ids, self.pad_token_id)
         aux_source = self.model.module if isinstance(self.model, DataParallel) else self.model
         auxiliary_loss = getattr(aux_source, "auxiliary_loss", None)
         if auxiliary_loss is not None:
@@ -318,6 +332,7 @@ class CausalLMTrainingLoss(torch.nn.Module):
 def evaluate(model, val_batches, config, device):
     was_training = model.training
     model.eval()
+    pad_token_id = getattr(config, "pad_token_id", None)
     total_nll = 0.0
     total_tokens = 0
     with torch.no_grad():
@@ -325,8 +340,8 @@ def evaluate(model, val_batches, config, device):
             input_ids = input_ids.to(device)
             with autocast_context(config.precision, device=device):
                 logits = model(input_ids=input_ids)
-                loss = causal_lm_loss(logits, input_ids)
-                num_next_tokens = input_ids[..., 1:].numel()
+                loss = causal_lm_loss(logits, input_ids, pad_token_id)
+                num_next_tokens = next_token_count(input_ids, pad_token_id)
                 total_nll += loss.item() * num_next_tokens
                 total_tokens += num_next_tokens
     if was_training:
@@ -515,6 +530,8 @@ def checked_train_config(config):
             f"batch_size={config.batch_size} must be divisible by "
             f"num_micro_batches={config.num_micro_batches}."
         )
+    if config.pad_token_id is not None and (not _is_int(config.pad_token_id) or config.pad_token_id < 0):
+        raise ValueError(f"pad_token_id must be a nonnegative int or None, got {config.pad_token_id!r}.")
     if config.num_evals <= 0:
         raise ValueError(f"num_evals must be positive, got {config.num_evals}.")
     if not isinstance(config.num_train_sequences, int) or isinstance(
@@ -578,7 +595,7 @@ def train(config):
     configure_deterministic_training(config.deterministic)
     metric_loggers = LoggerManager(
         config.metric_loggers,
-        enabled=config.wandb_online,
+        enabled=config.wandb_online or config.local_metrics,
     )
 
     train_dataset, val_dataset = load_train_and_val_datasets(config)
@@ -733,7 +750,7 @@ def train(config):
                 raise ValueError("Cannot resume: the checkpoint has no matching EMA state.")
         ema = ParameterEMA(list(base_model.parameters()), config.ema_decays, ema_state)
 
-    training_loss = CausalLMTrainingLoss(model)
+    training_loss = CausalLMTrainingLoss(model, config.pad_token_id)
     if torch_compile_enabled:
         assert num_cuda_devices == 1
         print(f"Compiling training loss with torch.compile(mode={torch_compile_mode!r})")
@@ -829,6 +846,16 @@ def train(config):
                         val_batches=val_batches,
                     ),
                 )
+                if config.local_metrics and train_logger_stats:
+                    model_save_path.mkdir(parents=True, exist_ok=True)
+                    with open(model_save_path / "norms.jsonl", "a") as f:
+                        f.write(json.dumps({
+                            "step": step,
+                            "lr": scheduler.get_last_lr()[0],
+                            "train_loss": current_loss_tensor.item(),
+                            "seq_len": int(input_ids.shape[-1]),
+                            **{k: float(v) for k, v in train_logger_stats.items()},
+                        }) + "\n")
 
                 if config.grad_norm is not None or config.fail_on_nonfinite:
                     torch.nn.utils.clip_grad_norm_(
@@ -926,7 +953,19 @@ def train(config):
                             ),
                         )
                     )
-                    print(print_str)
+                    print(print_str, flush=True)
+                    if checkpointer.enabled:
+                        model_save_path.mkdir(parents=True, exist_ok=True)
+                        with open(model_save_path / "evals.jsonl", "a") as f:
+                            f.write(json.dumps({
+                                "step": completed_steps,
+                                "total_steps": end_step,
+                                "sequences_processed": completed_steps * config.batch_size,
+                                "train_loss": current_loss,
+                                "lr": scheduler.get_last_lr()[0],
+                                "elapsed": elapsed_seconds,
+                                **stats,
+                            }) + "\n")
                     if config.wandb_online:
                         wandb.log({"optimizer_step": step, **stats})
 
