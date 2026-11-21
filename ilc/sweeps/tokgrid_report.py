@@ -107,6 +107,85 @@ def sse_grid(n, d, y, cross=False):
     return sse, coef
 
 
+KAPLAN_AD = np.geomspace(0.05, 2.0, 160)
+KAPLAN_RATIO = np.geomspace(0.05, 3.0, 160)
+KAPLAN_MODELS = {"free α_N, free α_D": 13, "free α_N, shared α_D": 11, "shared α_N, shared α_D": 9}
+
+
+def kaplan_grid(n, d, y):
+    if np.any(y <= 0):
+        return None
+    shape = (len(KAPLAN_AD), len(KAPLAN_RATIO), len(n))
+    z = y[None, :] ** (1 / KAPLAN_AD[:, None])
+    weight = (KAPLAN_AD[:, None] * z ** (KAPLAN_AD[:, None] - 1)) ** 2
+    pn = np.broadcast_to((n[None, :] ** -KAPLAN_RATIO[:, None])[None], shape)
+    pd = np.broadcast_to((1 / d)[None, None, :], shape)
+    zz = np.broadcast_to(z[:, None, :], shape)
+    ww = np.broadcast_to(weight[:, None, :], shape)
+    a11 = (ww * pn * pn).sum(-1)
+    a22 = (ww * pd * pd).sum(-1)
+    a12 = (ww * pn * pd).sum(-1)
+    b1 = (ww * pn * zz).sum(-1)
+    b2 = (ww * pd * zz).sum(-1)
+    det = a11 * a22 - a12 ** 2
+    with np.errstate(all="ignore"):
+        u = (a22 * b1 - a12 * b2) / det
+        w = (a11 * b2 - a12 * b1) / det
+        inner = u[..., None] * pn + w[..., None] * pd
+        pred = np.where(inner > 0, inner, np.nan) ** KAPLAN_AD[:, None, None]
+        sse = ((pred - y) ** 2).sum(-1)
+    sse[(u < 0) | (w < 0) | ~np.isfinite(sse)] = np.inf
+    return sse, u, w
+
+
+def kaplan_params(e, i, j, u, w):
+    ad, ratio = KAPLAN_AD[i], KAPLAN_RATIO[j]
+    return dict(E=e, alpha_D=float(ad), alpha_N=float(ad * ratio), N_c=float(u ** (1 / ratio)) if u > 0 else 0.0,
+                D_c=float(w), u=float(u), ratio=float(ratio))
+
+
+def kaplan_fits(points):
+    lmin = min(p[:, 2].min() for p in points.values())
+    best = {k: (np.inf, None) for k in KAPLAN_MODELS}
+    for e in np.linspace(0.0, lmin - 1e-3, E_GRID):
+        grids = {v: kaplan_grid(p[:, 0], p[:, 1], p[:, 2] - e) for v, p in points.items()}
+        if any(g is None for g in grids.values()):
+            continue
+        total, per = 0.0, {}
+        for v, (s, u, w) in grids.items():
+            i, j = np.unravel_index(np.argmin(s), s.shape)
+            total += s[i, j]
+            per[v] = kaplan_params(e, i, j, u[i, j], w[i, j])
+        if total < best["free α_N, free α_D"][0]:
+            best["free α_N, free α_D"] = (total, dict(E=e, per_vocab=per))
+        shared_ad = np.sum([s.min(axis=1) for s, _, _ in grids.values()], axis=0)
+        i = int(np.argmin(shared_ad))
+        if shared_ad[i] < best["free α_N, shared α_D"][0]:
+            per = {}
+            for v, (s, u, w) in grids.items():
+                j = int(np.argmin(s[i]))
+                per[v] = kaplan_params(e, i, j, u[i, j], w[i, j])
+            best["free α_N, shared α_D"] = (shared_ad[i], dict(E=e, per_vocab=per))
+        both = np.sum([s for s, _, _ in grids.values()], axis=0)
+        i, j = np.unravel_index(np.argmin(both), both.shape)
+        if both[i, j] < best["shared α_N, shared α_D"][0]:
+            best["shared α_N, shared α_D"] = (both[i, j], dict(E=e, per_vocab={
+                v: kaplan_params(e, i, j, u[i, j], w[i, j]) for v, (_, u, w) in grids.items()}))
+    npts = sum(len(p) for p in points.values())
+    out = {}
+    for k, (sse, fit) in best.items():
+        fit = json.loads(json.dumps(fit, default=float))
+        fit.update(sse=float(sse), rms=math.sqrt(sse / npts), params=KAPLAN_MODELS[k], npts=npts)
+        out[k] = fit
+    return out
+
+
+def predict_kaplan(fit, v, n, d):
+    pv = fit["per_vocab"][str(v)] if str(v) in fit["per_vocab"] else fit["per_vocab"][v]
+    inner = pv["u"] * np.asarray(n, dtype=float) ** -pv["ratio"] + pv["D_c"] / np.asarray(d, dtype=float)
+    return fit["E"] + inner ** pv["alpha_D"]
+
+
 MODELS = {"free α, free β": 13, "free α, shared β": 11, "shared α, shared β": 9, "free α, free β, + interaction": 16}
 
 
@@ -203,7 +282,8 @@ def slice_exponents(cells, fit):
     return rows
 
 
-def plot_slices(cells, fit, out):
+def plot_slices(cells, fit, out, pred=None, name="slices.png", label="shared-floor fit"):
+    pred = pred or predict
     fig, axes = plt.subplots(2, 3, figsize=(15, 8), facecolor=INK["surface"])
     for col, v in enumerate(tv.VOCABS):
         color = VOCAB_COLOR[v]
@@ -214,10 +294,10 @@ def plot_slices(cells, fit, out):
             if not sl:
                 continue
             ds = np.linspace(0.9, 8.6, 200)
-            ax.plot(ds, predict(fit, v, sl[0]["n"], ds), color=color, linewidth=1.6, alpha=0.35 + 0.3 * (d - 4) / 2)
+            ax.plot(ds, pred(fit, v, sl[0]["n"], ds), color=color, linewidth=1.6, alpha=0.35 + 0.3 * (d - 4) / 2)
             ax.plot([c["D"] for c in sl], [c["opt"] for c in sl], linestyle="none", marker=DEPTH_MARKER[d],
                     color=color, markersize=7, markeredgecolor=INK["surface"], label=f"d{d}")
-        ax.set_title(f"sp{v}: L* vs data at fixed depth (lines: shared-floor fit)", fontsize=9)
+        ax.set_title(f"sp{v}: L* vs data at fixed depth (lines: {label})", fontsize=9)
         ax.set_xlabel("training text (GB)")
         ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
         style(ax)
@@ -228,7 +308,7 @@ def plot_slices(cells, fit, out):
             if not sl:
                 continue
             ns = np.linspace(3.2, 33, 200)
-            ax.plot(ns, predict(fit, v, ns, sl[0]["D"]), color=color, linewidth=1.6, alpha=MULT_SHADE[m])
+            ax.plot(ns, pred(fit, v, ns, sl[0]["D"]), color=color, linewidth=1.6, alpha=MULT_SHADE[m])
             ax.plot([c["n"] for c in sl], [c["opt"] for c in sl], linestyle="none", marker="o", color=color,
                     alpha=MULT_SHADE[m], markersize=7, markeredgecolor=INK["surface"], label=f"{m:g}x data")
         ax.set_title(f"sp{v}: L* vs non-embedding size at fixed data", fontsize=9)
@@ -238,19 +318,20 @@ def plot_slices(cells, fit, out):
     for ax in axes[:, 0]:
         ax.set_ylabel("fitted optimal val bits per byte")
     fig.tight_layout()
-    fig.savefig(out / "slices.png", dpi=150)
+    fig.savefig(out / name, dpi=150)
     plt.close(fig)
 
 
-def plot_residuals(cells, fit, out):
+def plot_residuals(cells, fit, out, pred=None, name="residuals.png", label="shared-floor, free-α, shared-β fit"):
+    pred = pred or predict
     fig, axes = plt.subplots(1, 3, figsize=(14, 3.8), facecolor=INK["surface"])
-    lim = max(abs(c["opt"] - float(predict(fit, c["vocab"], c["n"], c["D"]))) for c in cells if c.get("opt") is not None)
+    lim = max(abs(c["opt"] - float(pred(fit, c["vocab"], c["n"], c["D"]))) for c in cells if c.get("opt") is not None)
     for ax, v in zip(axes, tv.VOCABS):
         grid = np.full((5, 4), np.nan)
         for c in cells:
             if c["vocab"] == v and c.get("opt") is not None:
                 grid[[4, 5, 6, 7, 8].index(c["depth"]), [0.5, 1, 2, 4].index(c["mult"])] = \
-                    1000 * (c["opt"] - float(predict(fit, v, c["n"], c["D"])))
+                    1000 * (c["opt"] - float(pred(fit, v, c["n"], c["D"])))
         ax.imshow(grid, cmap=DIVERGING, vmin=-1000 * lim, vmax=1000 * lim, origin="lower", aspect="auto")
         for (a, b), val in np.ndenumerate(grid):
             if np.isfinite(val):
@@ -260,10 +341,10 @@ def plot_residuals(cells, fit, out):
         ax.set_yticks(range(5))
         ax.set_yticklabels([f"d{d}" for d in (4, 5, 6, 7, 8)], fontsize=8)
         ax.set_title(f"sp{v}: L* − fit (millibits per byte)", fontsize=9, color=INK["primary"])
-    fig.suptitle("Residuals of the shared-floor, free-α, shared-β fit (blank = no cell)", fontsize=10,
+    fig.suptitle(f"Residuals of the {label} (blank = no cell)", fontsize=10,
                  color=INK["primary"])
     fig.tight_layout()
-    fig.savefig(out / "residuals.png", dpi=150)
+    fig.savefig(out / name, dpi=150)
     plt.close(fig)
 
 
@@ -368,6 +449,41 @@ def main():
                          + " | ".join(f"{a[s]['value']:.3f} ± {a[s]['se']:.3f}" if s in a else "—"
                                       for s in ("0.5x", "1x", "2x", "4x")) + " |")
         lines += ["", "![slices](slices.png)", "", "![residuals](residuals.png)", ""]
+        kaplan = kaplan_fits(points)
+        result["kaplan"] = kaplan
+        kbase = kaplan["free α_N, shared α_D"]
+        plot_slices(complete_cells, kbase, out, pred=predict_kaplan, name="slices_kaplan.png",
+                    label="Kaplan fit, shared E and α_D")
+        plot_residuals(complete_cells, kbase, out, pred=predict_kaplan, name="residuals_kaplan.png",
+                       label="Kaplan fit (shared E, free α_N, shared α_D)")
+        lines += ["## Kaplan form L = E + [(N_c/N)^(α_N/α_D) + D_c/D]^α_D", "",
+                  "Kaplan et al. (2020) joint form with an added shared floor E. α_N is the model-size exponent at "
+                  "unlimited data and α_D the data exponent at unlimited model size; the bracket couples N and D, so "
+                  "the effective data exponent at a fixed model size changes with N. Fitted on the same 41 cells: grid "
+                  "over E, α_D and α_N/α_D, with (N_c^(α_N/α_D), D_c) from weighted least squares on "
+                  "(L − E)^(1/α_D) (weights from the delta method) and the error scored on L itself. Same parameter "
+                  "counts as the additive models (13 / 11 / 9).", "",
+                  "| model | params | E | sp1024 α_N / α_D | sp4096 α_N / α_D | sp16384 α_N / α_D | N_c (M) | D_c (GB) | "
+                  "fit rms |", "|---|---|---|---|---|---|---|---|---|"]
+        for name, f in kaplan.items():
+            pv = {int(k): x for k, x in f["per_vocab"].items()}
+            lines.append(f"| {name} | {f['params']} | {f['E']:.3f} | "
+                         + " | ".join(f"{pv[v]['alpha_N']:.3f} / {pv[v]['alpha_D']:.3f}" for v in tv.VOCABS) + " | "
+                         + ", ".join(f"{pv[v]['N_c']:.3g}" for v in tv.VOCABS) + " | "
+                         + ", ".join(f"{pv[v]['D_c']:.3g}" for v in tv.VOCABS) + f" | {f['rms']:.5f} |")
+        ktests = [("shared α_N, shared α_D", "free α_N, shared α_D", "do tokenizers need their own α_N?"),
+                  ("free α_N, shared α_D", "free α_N, free α_D", "do tokenizers need their own α_D?")]
+        lines += ["", "| question | F | df | p |", "|---|---|---|---|"]
+        result["kaplan_tests"] = []
+        for small, big, q in ktests:
+            t = f_test(kaplan[small], kaplan[big])
+            result["kaplan_tests"].append(dict(small=small, big=big, **t))
+            lines.append(f"| {q} | {t['F']:.2f} | ({t['df1']}, {t['df2']}) | {t['p']:.3g} |")
+        add13, add16, kap13 = fits["free α, free β"], fits["free α, free β, + interaction"], kaplan["free α_N, free α_D"]
+        lines += ["", f"Comparison at equal parameter count (13): additive rms {add13['rms']:.5f}, Kaplan rms "
+                  f"{kap13['rms']:.5f}; the additive form with an explicit interaction term (16 parameters) has rms "
+                  f"{add16['rms']:.5f}.", "", "![Kaplan slices](slices_kaplan.png)", "",
+                  "![Kaplan residuals](residuals_kaplan.png)", ""]
     else:
         lines += ["", f"Joint fits wait for all cells: {', '.join(f'sp{v} {len(p)}/14' for v, p in points.items())}.", ""]
     (out / "tokgrid.json").write_text(json.dumps(result, indent=1, default=float) + "\n")
