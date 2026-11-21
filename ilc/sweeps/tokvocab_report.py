@@ -49,21 +49,32 @@ def load():
     return rows
 
 
-def fit_cell(cell, key):
+def fit_cell(cell, key, drop_worst=False):
     pts = [(math.log10(r["lr"]), math.log10(r["wd"]), r[key]) for r in cell if r["complete"]]
+    if drop_worst:
+        if len(pts) != 9:
+            return None
+        worst = max(pts, key=lambda p: p[2])
+        pts.remove(worst)
+        return dict(fit_points(pts, minimum=6, expected=8), dropped=worst[2], dropped_lr=10 ** worst[0],
+                    dropped_wd=10 ** worst[1])
+    return fit_points(pts)
+
+
+def fit_points(pts, minimum=6, expected=9):
     out = dict(n=len(pts))
     if pts:
         best = min(pts, key=lambda p: p[2])
         out.update(best=best[2], best_lr=10 ** best[0], best_wd=10 ** best[1])
-    if len(pts) < 6:
-        out["flag"] = f"only {len(pts)}/9 runs"
+    if len(pts) < minimum:
+        out["flag"] = f"only {len(pts)}/{expected} runs"
         return out
     x, y, z = (np.array(v) for v in zip(*pts))
     design = np.stack([np.ones_like(x), x, y, x * x, y * y, x * y], 1)
     coef, *_ = np.linalg.lstsq(design, z, rcond=None)
     out["rms"] = float(np.sqrt(np.mean((design @ coef - z) ** 2)))
     hess = np.array([[2 * coef[3], coef[5]], [coef[5], 2 * coef[4]]])
-    flags = [] if len(pts) == 9 else [f"{len(pts)}/9 runs"]
+    flags = [] if len(pts) == expected else [f"{len(pts)}/{expected} runs"]
     if np.all(np.linalg.eigvalsh(hess) > 0):
         xs, ys = np.linalg.solve(hess, -coef[1:3])
         out.update(opt=float(coef @ [1, xs, ys, xs * xs, ys * ys, xs * ys]), lr=10 ** xs, wd=10 ** ys,
@@ -86,6 +97,9 @@ def fits(rows):
             cell = [r for r in rows if r["vocab"] == vocab and r["mult"] == mult]
             done = [r for r in cell if r["complete"]]
             f = fit_cell(cell, "bpb")
+            f["drop"] = fit_cell(cell, "bpb", drop_worst=True)
+            if f["drop"]:
+                f.update({f"{k}_drop": f["drop"].get(k) for k in ("opt", "lr", "wd", "rms", "flag")})
             root = tv.expand(tv.data_dir(vocab))
             offsets = np.load(root / "train" / "offsets.npy", mmap_mode="r")
             val_offsets = np.load(root / "val" / "offsets.npy")
@@ -312,7 +326,7 @@ def main():
                                       **{k: r.get("provenance", {}).get(k) for k in
                                          ("node", "gpu", "commit", "job_id", "run_id")}) for r in rows], run_fields)
     fit_fields = ["vocab", "mult", "rows", "train_tokens", "n", "opt", "opt_loss", "lr", "wd", "best", "best_lr",
-                  "best_wd", "rms", "flag"]
+                  "best_wd", "rms", "flag", "opt_drop", "lr_drop", "wd_drop", "rms_drop", "flag_drop"]
     write_csv(out / "fits.csv", table, fit_fields)
     write_csv(out / "provenance.csv", events, list(events[0]) if events else ["name"])
     nodes = sorted({str(r["provenance"]["node"]).split(".")[0] for r in done})
@@ -369,6 +383,18 @@ def main():
                      f"{fmt(f.get('opt'))} | {fmt(f.get('opt_loss'))} | {fmt_g(f.get('lr'))} | {fmt_g(f.get('wd'))} | "
                      f"{fmt(f.get('best'))} ({fmt_g(f.get('best_lr'))}, {fmt_g(f.get('best_wd'))}) | "
                      f"{fmt(f.get('rms'), 5)} | {f.get('flag', '')} |")
+    lines += ["", "Robustness: the same fit with the worst of the nine runs left out (8 points, 2 residual degrees of "
+              "freedom). Where it moves L*, LR* or WD* a lot, the nine-point quadratic is being bent by that one "
+              "run and the grid point is the safer summary.", "",
+              "| tokenizer | data | dropped run (LR, WD, bpb) | L* (bpb) | LR* | WD* | fit rms | flag |",
+              "|---|---|---|---|---|---|---|---|"]
+    for f in table:
+        d = f.get("drop")
+        if not d:
+            continue
+        lines.append(f"| sp{f['vocab']} | {f['mult']:g}x | ({fmt_g(d.get('dropped_lr'))}, {fmt_g(d.get('dropped_wd'))}, "
+                     f"{fmt(d.get('dropped'))}) | {fmt(d.get('opt'))} | {fmt_g(d.get('lr'))} | {fmt_g(d.get('wd'))} | "
+                     f"{fmt(d.get('rms'), 5)} | {d.get('flag', '')} |")
     lines += ["", "![optimal bpb](optimal_bpb.png)", "", "![optimal hyperparameters](optimal_hparams.png)", "",
               "## All runs (final val bits per byte; nats/token in parentheses)", ""]
     for vocab in tv.VOCABS:
