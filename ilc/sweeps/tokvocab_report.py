@@ -89,7 +89,37 @@ def fit_points(pts, minimum=6, expected=9):
         flags.append("no interior minimum (Hessian not positive definite)")
     out["flag"] = "; ".join(flags)
     out["coef"] = coef.tolist()
+    if "log_lr" in out:
+        out.update(bootstrap_optimum(design, coef, z))
     return out
+
+
+def stationary_point(coef):
+    hess = np.array([[2 * coef[3], coef[5]], [coef[5], 2 * coef[4]]])
+    if not np.all(np.linalg.eigvalsh(hess) > 0):
+        return None
+    return np.linalg.solve(hess, -coef[1:3])
+
+
+def bootstrap_optimum(design, coef, z, draws=2000, seed=0):
+    rng = np.random.default_rng(seed)
+    fitted = design @ coef
+    resid = z - fitted
+    resid = resid * math.sqrt(len(z) / max(len(z) - design.shape[1], 1))
+    samples = []
+    for _ in range(draws):
+        boot = fitted + rng.choice(resid, size=len(z), replace=True)
+        c, *_ = np.linalg.lstsq(design, boot, rcond=None)
+        point = stationary_point(c)
+        if point is not None:
+            samples.append(point)
+    if len(samples) < draws // 2:
+        return dict(boot_ok=len(samples) / draws)
+    s = np.array(samples)
+    lo, hi = np.percentile(s, [16, 84], axis=0)
+    return dict(boot_ok=len(samples) / draws, log_lr_lo=float(lo[0]), log_lr_hi=float(hi[0]),
+                log_wd_lo=float(lo[1]), log_wd_hi=float(hi[1]),
+                log_lrwd_lo=float(np.percentile(s.sum(1), 16)), log_lrwd_hi=float(np.percentile(s.sum(1), 84)))
 
 
 def fits(rows):
@@ -153,6 +183,108 @@ def scaling_fits(table):
             out.append(dict(vocab=vocab, key=key, label=label, d=d.tolist(), loss=loss.tolist(), pure=pure,
                             local=local, saturating=sat))
     return out
+
+
+HPARAMS = (("lr", "LR*"), ("wd", "WD*"), ("lrwd", "LR*·WD*"))
+
+
+def loglog_slope(x, y):
+    lx, ly = np.log10(x), np.log10(y)
+    slope, intercept = np.polyfit(lx, ly, 1)
+    resid = ly - (slope * lx + intercept)
+    se = math.sqrt(float(np.sum(resid ** 2)) / max(len(x) - 2, 1) / float(np.sum((lx - lx.mean()) ** 2)))
+    return dict(exponent=float(slope), prefactor=float(10 ** intercept), se=se)
+
+
+def hparam_values(f, suffix):
+    lr, wd = f.get(f"lr{suffix}"), f.get(f"wd{suffix}")
+    if lr is None or wd is None:
+        return None
+    return dict(lr=lr, wd=wd, lrwd=lr * wd)
+
+
+def hparam_scaling(table):
+    out = []
+    for vocab in tv.VOCABS:
+        cells = sorted((f for f in table if f["vocab"] == vocab), key=lambda f: f["mult"])
+        for suffix, label in (("", "nine-run fit"), ("_drop", "worst-run-dropped fit")):
+            vals = [(f, hparam_values(f, suffix)) for f in cells]
+            vals = [(f, v) for f, v in vals if v is not None]
+            if len(vals) < 3:
+                continue
+            d = np.array([f["train_bytes"] / 1e9 for f, _ in vals])
+            fits_ = {key: loglog_slope(d, np.array([v[key] for _, v in vals])) for key, _ in HPARAMS}
+            steps = [f["rows"] // tv.BATCH for f, _ in vals]
+            tau = [1 / (v["lrwd"] * s) for (_, v), s in zip(vals, steps)]
+            out.append(dict(vocab=vocab, suffix=suffix, label=label, d=d.tolist(), steps=steps,
+                            values=[v for _, v in vals], fits=fits_, tau_fraction=tau,
+                            intervals=[{k: f.get(k) for k in ("log_lr_lo", "log_lr_hi", "log_wd_lo", "log_wd_hi",
+                                                              "log_lrwd_lo", "log_lrwd_hi")} for f, _ in vals]
+                            if suffix == "" else None))
+    return out
+
+
+def plot_hparam_scaling(hs, out):
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4), facecolor=INK["surface"])
+    for ax, (key, name) in zip(axes, HPARAMS):
+        for s in (s for s in hs if s["suffix"] == ""):
+            color = VOCAB_COLOR[s["vocab"]]
+            d = np.array(s["d"])
+            y = np.array([v[key] for v in s["values"]])
+            lo = np.array([10 ** iv[f"log_{key}_lo"] if iv.get(f"log_{key}_lo") is not None else np.nan
+                           for iv in s["intervals"]])
+            hi = np.array([10 ** iv[f"log_{key}_hi"] if iv.get(f"log_{key}_hi") is not None else np.nan
+                           for iv in s["intervals"]])
+            offset = {1024: -0.12, 4096: 0.0, 16384: 0.12}[s["vocab"]]
+            ax.errorbar(d + offset, y, yerr=[np.clip(y - lo, 0, None), np.clip(hi - y, 0, None)], fmt="o",
+                        color=color, markersize=7, capsize=3, linewidth=1.2, markeredgecolor=INK["surface"])
+            f = s["fits"][key]
+            grid = np.linspace(d.min() * 0.9, d.max() * 1.05, 200)
+            ax.plot(grid, f["prefactor"] * grid ** f["exponent"], color=color, linewidth=2,
+                    label=f"sp{s['vocab']}: exponent {f['exponent']:+.2f} ± {f['se']:.2f}")
+        if key in ("lr", "wd"):
+            for v in (tv.LRS if key == "lr" else tv.WDS):
+                ax.axhline(v, color=INK["axis"], linewidth=0.8, linestyle=(0, (3, 3)))
+        ax.set_title(f"{name} vs data: nine-run fit, 16–84% residual-bootstrap bars", fontsize=9)
+        ax.set_xlabel("training text (GB of UTF-8)")
+        ax.set_ylabel(name)
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
+        style(ax)
+    axes[1].set_ylim(0, 0.8)
+    fig.tight_layout()
+    fig.savefig(out / "hparam_scaling.png", dpi=150)
+    plt.close(fig)
+
+
+def hparam_lines(hs):
+    lines = ["## Optimal LR and WD over data", "",
+             "Each fitted optimum from the LR x WD quadratic is regressed on data as a power law, X* = c·D^k "
+             "(least squares on log10 X* vs log10 D, four points; ± is the regression standard error with 2 residual "
+             "degrees of freedom). LR*·WD* is the per-step AdamW decay coefficient at peak LR; τ/T = 1/(LR*·WD*·T) "
+             "is the decay timescale as a fraction of the run's T steps (at peak LR; the linear schedule's average LR "
+             "is about half of that, so the effective timescale is about twice as long).", "",
+             "| tokenizer | fit | LR* exponent | WD* exponent | LR*·WD* exponent | LR* (0.5x→4x) | WD* (0.5x→4x) | "
+             "τ/T (0.5x→4x) |", "|---|---|---|---|---|---|---|---|"]
+    for s in hs:
+        f = s["fits"]
+        lines.append(
+            f"| sp{s['vocab']} | {s['label']} | {f['lr']['exponent']:+.3f} ± {f['lr']['se']:.3f} | "
+            f"{f['wd']['exponent']:+.3f} ± {f['wd']['se']:.3f} | {f['lrwd']['exponent']:+.3f} ± {f['lrwd']['se']:.3f} | "
+            + ", ".join(f"{v['lr']:.2e}" for v in s["values"]) + " | "
+            + ", ".join(f"{v['wd']:.3f}" for v in s["values"]) + " | "
+            + ", ".join(f"{t:.3f}" for t in s["tau_fraction"]) + " |")
+    lines += ["", "Bootstrap intervals (16–84%) on each cell's nine-run optimum, from resampling that cell's fit "
+              "residuals (inflated by sqrt(9/3)); they measure how tightly the quadratic pins the optimum, not seed "
+              "noise:", "", "| tokenizer | data | LR* | LR* interval | WD* | WD* interval |", "|---|---|---|---|---|---|"]
+    for s in (s for s in hs if s["suffix"] == ""):
+        for m, v, iv in zip(tv.MULTS, s["values"], s["intervals"]):
+            lri = (f"{10 ** iv['log_lr_lo']:.2e} – {10 ** iv['log_lr_hi']:.2e}" if iv.get("log_lr_lo") is not None
+                   else "—")
+            wdi = (f"{10 ** iv['log_wd_lo']:.3f} – {10 ** iv['log_wd_hi']:.3f}" if iv.get("log_wd_lo") is not None
+                   else "—")
+            lines.append(f"| sp{s['vocab']} | {m:g}x | {v['lr']:.2e} | {lri} | {v['wd']:.3f} | {wdi} |")
+    lines += ["", "![hyperparameter scaling](hparam_scaling.png)", ""]
+    return lines
 
 
 def plot_scaling(scaling, out):
@@ -446,6 +578,10 @@ def main():
     if scaling:
         plot_scaling(scaling, out)
         (out / "scaling.json").write_text(json.dumps(scaling, indent=1) + "\n")
+    hs = hparam_scaling(table)
+    if hs:
+        plot_hparam_scaling(hs, out)
+        (out / "hparam_scaling.json").write_text(json.dumps(hs, indent=1) + "\n")
     run_fields = ["name", "vocab", "mult", "lr", "wd", "complete", "loss", "bpb", "train_tokens", "node", "gpu",
                   "commit", "job_id", "run_id", "run_dir"]
     write_csv(out / "runs.csv", [dict(r, train_tokens=r.get("data", {}).get("train_tokens"),
@@ -524,6 +660,8 @@ def main():
     lines += ["", "![optimal bpb](optimal_bpb.png)", "", "![optimal hyperparameters](optimal_hparams.png)", ""]
     if scaling:
         lines += scaling_lines(scaling)
+    if hs:
+        lines += hparam_lines(hs)
     lines += [
               "## All runs (final val bits per byte; nats/token in parentheses)", ""]
     for vocab in tv.VOCABS:
