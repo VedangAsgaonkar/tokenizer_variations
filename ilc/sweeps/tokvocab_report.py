@@ -140,7 +140,24 @@ def style(ax):
     ax.title.set_color(INK["primary"])
 
 
-def series_plot(ax, table, key, ylabel, label_end=True):
+def place_end_labels(ax, ends, min_gap_pt=11):
+    if not ends:
+        return
+    ax.figure.canvas.draw()
+    to_pt = 72 / ax.figure.dpi
+    placed = sorted((ax.transData.transform((x, y))[1] * to_pt, x, y, text) for x, y, text in ends)
+    positions = []
+    for k, (pt, x, y, text) in enumerate(placed):
+        pos = pt if not positions else max(pt, positions[-1] + min_gap_pt)
+        positions.append(pos)
+    shift = (sum(p for p, *_ in placed) - sum(positions)) / len(positions)
+    for (pt, x, y, text), pos in zip(placed, positions):
+        ax.annotate(text, (x, y), xytext=(8, pos + shift - pt), textcoords="offset points", va="center", fontsize=8,
+                    color=INK["secondary"])
+
+
+def series_plot(ax, table, key, ylabel):
+    ends = []
     for vocab in tv.VOCABS:
         pts = [(f["mult"], f.get(key), "LR*" in f.get("flag", "") or "WD*" in f.get("flag", "") or "no interior" in
                 f.get("flag", "")) for f in table if f["vocab"] == vocab and f.get(key) is not None]
@@ -152,36 +169,38 @@ def series_plot(ax, table, key, ylabel, label_end=True):
         for x, y, b in pts:
             ax.plot([x], [y], marker="o", markersize=8, color=color, markerfacecolor=INK["surface"] if b else color,
                     markeredgewidth=2)
-        if label_end:
-            ax.annotate(f"sp{vocab}", (xs[-1], ys[-1]), xytext=(6, 0), textcoords="offset points", va="center",
-                        fontsize=8, color=INK["secondary"])
+        ends.append((xs[-1], ys[-1], f"sp{vocab}"))
     ax.set_xticks(tv.MULTS)
     ax.set_xticklabels([f"{m:g}x" for m in tv.MULTS])
+    ax.set_xlim(min(tv.MULTS) - 0.25, max(tv.MULTS) + 0.6)
     ax.set_xlabel("training data (x 600k sequences)")
     ax.set_ylabel(ylabel)
     style(ax)
+    return ends
 
 
 def plot_optimum(table, out):
     fig, ax = plt.subplots(figsize=(6.4, 4), facecolor=INK["surface"])
-    series_plot(ax, table, "opt", "fitted optimal val bits per byte")
+    ends = series_plot(ax, table, "opt", "fitted optimal val bits per byte")
     ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
     ax.set_title("Optimal loss (quadratic fit in log LR, log WD); hollow = flagged fit", fontsize=9)
     fig.tight_layout()
+    place_end_labels(ax, ends)
     fig.savefig(out / "optimal_bpb.png", dpi=150)
     plt.close(fig)
 
 
 def plot_hparams(table, out):
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), facecolor=INK["surface"])
-    series_plot(axes[0], table, "lr", "fitted LR*")
-    series_plot(axes[1], table, "wd", "fitted WD*")
+    ends = [series_plot(axes[0], table, "lr", "fitted LR*"), series_plot(axes[1], table, "wd", "fitted WD*")]
     for ax, values, label in ((axes[0], tv.LRS, "LR"), (axes[1], tv.WDS, "WD")):
         for v in values:
             ax.axhline(v, color=INK["axis"], linewidth=0.8, linestyle=(0, (3, 3)))
         ax.set_title(f"Fitted {label}* (dashed: grid values; hollow = flagged fit)", fontsize=9)
     axes[0].legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
     fig.tight_layout()
+    for ax, e in zip(axes, ends):
+        place_end_labels(ax, e)
     fig.savefig(out / "optimal_hparams.png", dpi=150)
     plt.close(fig)
 
