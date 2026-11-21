@@ -1,0 +1,396 @@
+import argparse
+import csv
+import json
+import math
+import pickle
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.colors import LinearSegmentedColormap
+
+from ilc.sweeps import tokvocab as tv
+
+REPO = Path(__file__).resolve().parents[2]
+INK = dict(surface="#fcfcfb", primary="#0b0b0b", secondary="#52514e", muted="#898781", grid="#e1e0d9",
+           axis="#c3c2b7")
+VOCAB_COLOR = {1024: "#2a78d6", 4096: "#eb6834", 16384: "#1baf7a"}
+SEQ = LinearSegmentedColormap.from_list("seq", ["#cde2fb", "#86b6ef", "#3987e5", "#1c5cab", "#0d366b"])
+X_RANGE = (math.log10(min(tv.LRS)), math.log10(max(tv.LRS)))
+Y_RANGE = (math.log10(min(tv.WDS)), math.log10(max(tv.WDS)))
+
+
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def load():
+    rows = []
+    for vocab, mult, lr, wd in tv.points():
+        run = tv.runs_dir() / tv.name(vocab, mult, lr, wd)
+        row = dict(name=run.name, vocab=vocab, mult=mult, lr=lr, wd=wd, run_dir=str(run), complete=False)
+        path = run / "result.pkl"
+        if path.exists():
+            obj = pickle.loads(path.read_bytes())
+            row.update(complete=True, loss=obj["val_loss"], bpb=obj["val_bpb"], history=obj["history"],
+                       data=obj["data"], provenance=obj["provenance"], schedule=obj["schedule"])
+        else:
+            evals = read_jsonl(run / "evals.jsonl")
+            row.update(progress=evals[-1]["step"] if evals else 0)
+        rows.append(row)
+    return rows
+
+
+def fit_cell(cell, key):
+    pts = [(math.log10(r["lr"]), math.log10(r["wd"]), r[key]) for r in cell if r["complete"]]
+    out = dict(n=len(pts))
+    if pts:
+        best = min(pts, key=lambda p: p[2])
+        out.update(best=best[2], best_lr=10 ** best[0], best_wd=10 ** best[1])
+    if len(pts) < 6:
+        out["flag"] = f"only {len(pts)}/9 runs"
+        return out
+    x, y, z = (np.array(v) for v in zip(*pts))
+    design = np.stack([np.ones_like(x), x, y, x * x, y * y, x * y], 1)
+    coef, *_ = np.linalg.lstsq(design, z, rcond=None)
+    out["rms"] = float(np.sqrt(np.mean((design @ coef - z) ** 2)))
+    hess = np.array([[2 * coef[3], coef[5]], [coef[5], 2 * coef[4]]])
+    flags = [] if len(pts) == 9 else [f"{len(pts)}/9 runs"]
+    if np.all(np.linalg.eigvalsh(hess) > 0):
+        xs, ys = np.linalg.solve(hess, -coef[1:3])
+        out.update(opt=float(coef @ [1, xs, ys, xs * xs, ys * ys, xs * ys]), lr=10 ** xs, wd=10 ** ys,
+                   log_lr=float(xs), log_wd=float(ys))
+        if not (X_RANGE[0] <= xs <= X_RANGE[1]):
+            flags.append("LR* outside grid")
+        if not (Y_RANGE[0] <= ys <= Y_RANGE[1]):
+            flags.append("WD* outside grid")
+    else:
+        flags.append("no interior minimum (Hessian not positive definite)")
+    out["flag"] = "; ".join(flags)
+    out["coef"] = coef.tolist()
+    return out
+
+
+def fits(rows):
+    table = []
+    for vocab in tv.VOCABS:
+        for mult in tv.MULTS:
+            cell = [r for r in rows if r["vocab"] == vocab and r["mult"] == mult]
+            done = [r for r in cell if r["complete"]]
+            f = fit_cell(cell, "bpb")
+            scale = None
+            if done:
+                d = done[0]["data"]
+                scale = d["val_targets"] / (d["val_bytes"] * math.log(2))
+                f["train_tokens"] = d["train_tokens"]
+                f["train_bytes"] = d["train_bytes"]
+            f.update(vocab=vocab, mult=mult, rows=tv.rows(mult), scale=scale,
+                     opt_loss=f["opt"] / scale if "opt" in f and scale else None)
+            table.append(f)
+    return table
+
+
+def fmt(value, digits=4):
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def fmt_g(value):
+    return "—" if value is None else f"{value:.3g}"
+
+
+def style(ax):
+    ax.set_facecolor(INK["surface"])
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(INK["axis"])
+    ax.tick_params(colors=INK["secondary"], labelsize=8)
+    ax.grid(True, color=INK["grid"], linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.xaxis.label.set_color(INK["secondary"])
+    ax.yaxis.label.set_color(INK["secondary"])
+    ax.title.set_color(INK["primary"])
+
+
+def series_plot(ax, table, key, ylabel, label_end=True):
+    for vocab in tv.VOCABS:
+        pts = [(f["mult"], f.get(key), "LR*" in f.get("flag", "") or "WD*" in f.get("flag", "") or "no interior" in
+                f.get("flag", "")) for f in table if f["vocab"] == vocab and f.get(key) is not None]
+        if not pts:
+            continue
+        xs, ys, bad = zip(*pts)
+        color = VOCAB_COLOR[vocab]
+        ax.plot(xs, ys, color=color, linewidth=2, label=f"sp{vocab}")
+        for x, y, b in pts:
+            ax.plot([x], [y], marker="o", markersize=8, color=color, markerfacecolor=INK["surface"] if b else color,
+                    markeredgewidth=2)
+        if label_end:
+            ax.annotate(f"sp{vocab}", (xs[-1], ys[-1]), xytext=(6, 0), textcoords="offset points", va="center",
+                        fontsize=8, color=INK["secondary"])
+    ax.set_xticks(tv.MULTS)
+    ax.set_xticklabels([f"{m:g}x" for m in tv.MULTS])
+    ax.set_xlabel("training data (x 600k sequences)")
+    ax.set_ylabel(ylabel)
+    style(ax)
+
+
+def plot_optimum(table, out):
+    fig, ax = plt.subplots(figsize=(6.4, 4), facecolor=INK["surface"])
+    series_plot(ax, table, "opt", "fitted optimal val bits per byte")
+    ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
+    ax.set_title("Optimal loss (quadratic fit in log LR, log WD); hollow = flagged fit", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out / "optimal_bpb.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_hparams(table, out):
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), facecolor=INK["surface"])
+    series_plot(axes[0], table, "lr", "fitted LR*")
+    series_plot(axes[1], table, "wd", "fitted WD*")
+    for ax, values, label in ((axes[0], tv.LRS, "LR"), (axes[1], tv.WDS, "WD")):
+        for v in values:
+            ax.axhline(v, color=INK["axis"], linewidth=0.8, linestyle=(0, (3, 3)))
+        ax.set_title(f"Fitted {label}* (dashed: grid values; hollow = flagged fit)", fontsize=9)
+    axes[0].legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
+    fig.tight_layout()
+    fig.savefig(out / "optimal_hparams.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_grids(rows, table, out):
+    fig, axes = plt.subplots(len(tv.VOCABS), len(tv.MULTS), figsize=(13, 9.5), facecolor=INK["surface"])
+    for i, vocab in enumerate(tv.VOCABS):
+        vals = [r["bpb"] for r in rows if r["vocab"] == vocab and r["complete"]]
+        lo, hi = (min(vals), max(vals)) if vals else (0, 1)
+        for j, mult in enumerate(tv.MULTS):
+            ax = axes[i][j]
+            grid = np.full((len(tv.WDS), len(tv.LRS)), np.nan)
+            for r in rows:
+                if r["vocab"] == vocab and r["mult"] == mult and r["complete"]:
+                    grid[tv.WDS.index(r["wd"]), tv.LRS.index(r["lr"])] = r["bpb"]
+            ax.imshow(grid, cmap=SEQ.reversed(), vmin=lo, vmax=hi, origin="lower", aspect="auto")
+            finite = grid[np.isfinite(grid)]
+            for (a, b), v in np.ndenumerate(grid):
+                if np.isfinite(v):
+                    dark = (v - lo) / max(hi - lo, 1e-12) < 0.5
+                    ax.text(b, a, f"{v:.4f}", ha="center", va="center", fontsize=7.5,
+                            color="#ffffff" if dark else INK["primary"],
+                            fontweight="bold" if finite.size and v == finite.min() else "normal")
+            f = next(f for f in table if f["vocab"] == vocab and f["mult"] == mult)
+            if "log_lr" in f:
+                px = (f["log_lr"] - X_RANGE[0]) / (X_RANGE[1] - X_RANGE[0]) * (len(tv.LRS) - 1)
+                py = (f["log_wd"] - Y_RANGE[0]) / (Y_RANGE[1] - Y_RANGE[0]) * (len(tv.WDS) - 1)
+                if -0.5 <= px <= len(tv.LRS) - 0.5 and -0.5 <= py <= len(tv.WDS) - 0.5:
+                    ax.plot([px], [py], marker="x", markersize=9, color=VOCAB_COLOR[4096], markeredgewidth=2)
+            ax.set_xticks(range(len(tv.LRS)))
+            ax.set_xticklabels([f"{v:g}" for v in tv.LRS], fontsize=7)
+            ax.set_yticks(range(len(tv.WDS)))
+            ax.set_yticklabels([f"{v:g}" for v in tv.WDS], fontsize=7)
+            ax.set_title(f"sp{vocab}, {mult:g}x", fontsize=9, color=INK["primary"])
+            if i == len(tv.VOCABS) - 1:
+                ax.set_xlabel("LR", fontsize=8, color=INK["secondary"])
+            if j == 0:
+                ax.set_ylabel("WD", fontsize=8, color=INK["secondary"])
+    fig.suptitle("Final val bits per byte on the 3x3 LR x WD grid (bold = best; x = fitted optimum when inside); "
+                 "colour scale shared within a row", fontsize=10, color=INK["primary"])
+    fig.tight_layout()
+    fig.savefig(out / "grids.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_curves(rows, out):
+    fig, axes = plt.subplots(1, len(tv.MULTS), figsize=(14, 3.8), facecolor=INK["surface"], sharey=True)
+    for ax, mult in zip(axes, tv.MULTS):
+        for vocab in tv.VOCABS:
+            cell = [r for r in rows if r["vocab"] == vocab and r["mult"] == mult and r["complete"]]
+            if not cell:
+                continue
+            best = min(cell, key=lambda r: r["bpb"])
+            hist = [h for h in best["history"] if h.get("val_bpb") is not None]
+            xs = [h["step"] / h["total_steps"] for h in hist]
+            ax.plot(xs, [h["val_bpb"] for h in hist], color=VOCAB_COLOR[vocab], linewidth=2,
+                    label=f"sp{vocab} (lr {best['lr']:g}, wd {best['wd']:g})")
+        ax.set_title(f"{mult:g}x data: best grid run per vocab", fontsize=9)
+        ax.set_xlabel("fraction of training")
+        ax.legend(frameon=False, fontsize=7, labelcolor=INK["secondary"])
+        style(ax)
+    axes[0].set_ylabel("val bits per byte")
+    lows = [r["bpb"] for r in rows if r["complete"]]
+    if lows:
+        axes[0].set_ylim(min(lows) - 0.02, min(lows) + 0.6)
+    fig.tight_layout()
+    fig.savefig(out / "best_curves.png", dpi=150)
+    plt.close(fig)
+
+
+def write_csv(path, rows, fields):
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def attempts(rows, logs):
+    out = []
+    for r in rows:
+        for e in read_jsonl(Path(r["run_dir"]) / "attempts.jsonl"):
+            rid, jid = e.get("run_id", ""), e.get("job_id", "")
+            out.append(dict(name=r["name"], vocab=r["vocab"], mult=r["mult"], lr=r["lr"], wd=r["wd"], event=e["event"],
+                            run_id=rid, job_id=jid, restart=e.get("restart"), node=e.get("node"), gpu=e.get("gpu"),
+                            commit=e.get("commit"), elapsed=e.get("elapsed"), val_loss=e.get("val_loss"),
+                            val_bpb=e.get("val_bpb"), error=e.get("error", ""),
+                            time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["time"])),
+                            stdout_log=str(logs / f"{rid}_{jid}.out"), args_file=str(logs / f"{rid}.args.json"),
+                            lock_file=str(logs / f"{rid}.pixi.lock"), run_dir=r["run_dir"]))
+    return out
+
+
+def resume_lines(events):
+    by_run = {}
+    for e in events:
+        if e["event"] == "start":
+            by_run.setdefault(e["name"], []).append(e)
+    lines = [f"- `{n}`: {len(s)} attempts ({' → '.join(f'job {e['job_id']} on {str(e['node']).split('.')[0]}' for e in s)})"
+             for n, s in by_run.items() if len(s) > 1]
+    if not lines:
+        return []
+    return ["", "Runs that were interrupted (il-lo preemption or wall clock) and resumed from their own rolling "
+            "`latest.pt` in the same run directory:", ""] + lines
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True).stdout.strip()
+
+
+def data_table():
+    lines = ["| tokenizer | train rows (4x) | train tokens (4x) | mean / p99 / max row length | padded context | "
+             "val tokens | bytes per token (val) |", "|---|---|---|---|---|---|---|"]
+    for vocab in tv.VOCABS:
+        root = tv.expand(tv.data_dir(vocab))
+        tm = json.loads((root / "train" / "metadata.json").read_text())
+        vm = json.loads((root / "val" / "metadata.json").read_text())
+        L = tm["lengths"]
+        lines.append(f"| `{tm['tokenizer']}` | {tm['num_sequences']:,} | {tm['num_tokens']:,} | "
+                     f"{L['mean']:.0f} / {L['p99']:.0f} / {L['max']} | {tm['seq_len']} | {vm['num_tokens']:,} | "
+                     f"{vm['total_bytes'] / (vm['num_tokens'] - vm['num_sequences']):.3f} |")
+    return lines
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    rows = load()
+    table = fits(rows)
+    done = [r for r in rows if r["complete"]]
+    logs = tv.expand(tv.ROOT) / tv.EXPT / "slurm-logs"
+    events = attempts(rows, logs)
+    plot_optimum(table, out)
+    plot_hparams(table, out)
+    plot_grids(rows, table, out)
+    plot_curves(rows, out)
+    run_fields = ["name", "vocab", "mult", "lr", "wd", "complete", "loss", "bpb", "train_tokens", "node", "gpu",
+                  "commit", "job_id", "run_id", "run_dir"]
+    write_csv(out / "runs.csv", [dict(r, train_tokens=r.get("data", {}).get("train_tokens"),
+                                      **{k: r.get("provenance", {}).get(k) for k in
+                                         ("node", "gpu", "commit", "job_id", "run_id")}) for r in rows], run_fields)
+    fit_fields = ["vocab", "mult", "rows", "train_tokens", "n", "opt", "opt_loss", "lr", "wd", "best", "best_lr",
+                  "best_wd", "rms", "flag"]
+    write_csv(out / "fits.csv", table, fit_fields)
+    write_csv(out / "provenance.csv", events, list(events[0]) if events else ["name"])
+    nodes = sorted({str(r["provenance"]["node"]).split(".")[0] for r in done})
+    gpus = sorted({r["provenance"]["gpu"] for r in done})
+    commits = sorted({r["provenance"]["commit"][:7] for r in done})
+    lines = [
+        "# Tokenizer vocabulary sweep: d8, LR x WD at four data sizes",
+        "",
+        f"Generated by `ilc/sweeps/tokvocab_report.py` at {time.strftime('%Y-%m-%d %H:%M %Z')} on "
+        f"{socket.gethostname().split('.')[0]} from commit `{git('rev-parse', '--short', 'HEAD')}` "
+        f"(branch `{git('rev-parse', '--abbrev-ref', 'HEAD')}`). Do not hand-edit; rerun "
+        f"`pixi run python -m ilc.sweeps.tokvocab_report --out {args.out}`.",
+        "",
+        f"- Completed runs: {len(done)}/{len(rows)}.",
+        f"- Result objects: `{tv.runs_dir()}/<run>/result.pkl` (config, data stats, eval history with val bpb, "
+        "per-module norms every 100 steps, provenance); raw `evals.jsonl`, `norms.jsonl`, `attempts.jsonl` beside them.",
+        f"- Slurm logs, submitted args and pixi locks: `{logs}`.",
+        f"- Provenance: `provenance.csv` ({len(events)} attempt events); per-run table `runs.csv`; fits `fits.csv`.",
+        f"- Nodes: {', '.join(nodes) or '—'}; GPUs: {', '.join(gpus) or '—'}; commits: {', '.join(commits) or '—'}.",
+        "",
+        "## Setup",
+        "",
+        "d8 (8 layers, width 512, untied embeddings), batch 64 sequences, AdamW (0.9, 0.95), clip 1.0, 1% warmup then "
+        "linear decay to zero, single seed (data and model seed 42). Each training row is the same DCLM text for every "
+        "tokenizer: the first 2.4M rows of the seed-42 permutation of the 9.6M-row base set, decoded from the course "
+        "sp4096 ids and re-encoded (exact round trip; sp4096 rows are the original ids). Data sizes are nested prefixes: "
+        "0.5x = 299,968 rows (4,687 full batches), 1x = 600,000, 2x = 1.2M, 4x = 2.4M, so step counts are equal across "
+        "tokenizers. Rows are right-padded per batch (to the batch max, rounded up to 128) and padded targets are "
+        "masked out of training and validation loss.",
+        "",
+        "Validation is the same 1,000 rows of text for every tokenizer. Bits per byte = total next-token NLL (incl. EOS "
+        "predictions) / (ln 2 x UTF-8 bytes of the rows' text); it is the comparable number across tokenizers, while "
+        "per-token loss is not. Within a tokenizer the two differ by a constant factor, so the fitted LR*/WD* are the "
+        "same for either.",
+        "",
+        "Fit: BPB = c0 + c1 x + c2 y + c3 x^2 + c4 y^2 + c5 xy with x = log10 LR, y = log10 WD, least squares on the "
+        "nine final values (3 residual degrees of freedom); the optimum is the stationary point. Fits whose optimum "
+        "falls outside the grid, or with no interior minimum, are flagged and reported as is (no extension runs).",
+        "",
+        "Tokenizers (all SentencePiece BPE trained with the official Parameter Golf script on the same 5M FineWeb "
+        "documents, byte fallback, split digits, nmt_nfkc): sp1024 `willdepueoai/parameter-golf` (official), sp4096 "
+        "`kevclark/parameter-golf` (course), sp16384 `tranphat1806/parameter-golf` (community).",
+        "",
+        *data_table(),
+        "",
+        "## Fitted optima",
+        "",
+        "| tokenizer | data | train tokens | runs | L* (bpb) | L* (nats/token) | LR* | WD* | best grid bpb (LR, WD) | "
+        "fit rms | flag |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for f in table:
+        lines.append(f"| sp{f['vocab']} | {f['mult']:g}x | {f.get('train_tokens', 0) / 1e9:.2f}B | {f['n']}/9 | "
+                     f"{fmt(f.get('opt'))} | {fmt(f.get('opt_loss'))} | {fmt_g(f.get('lr'))} | {fmt_g(f.get('wd'))} | "
+                     f"{fmt(f.get('best'))} ({fmt_g(f.get('best_lr'))}, {fmt_g(f.get('best_wd'))}) | "
+                     f"{fmt(f.get('rms'), 5)} | {f.get('flag', '')} |")
+    lines += ["", "![optimal bpb](optimal_bpb.png)", "", "![optimal hyperparameters](optimal_hparams.png)", "",
+              "## All runs (final val bits per byte; nats/token in parentheses)", ""]
+    for vocab in tv.VOCABS:
+        lines += [f"### sp{vocab}", "", "| data | LR | " + " | ".join(f"WD {w:g}" for w in tv.WDS) + " |",
+                  "|---|---|" + "---|" * len(tv.WDS)]
+        for mult in tv.MULTS:
+            for lr in tv.LRS:
+                cells = []
+                for wd in tv.WDS:
+                    r = next(r for r in rows if (r["vocab"], r["mult"], r["lr"], r["wd"]) == (vocab, mult, lr, wd))
+                    cells.append(f"{fmt(r['bpb'])} ({fmt(r['loss'])})" if r["complete"] else
+                                 f"running {r.get('progress', 0)}" if r.get("progress") else "—")
+                lines.append(f"| {mult:g}x | {lr:g} | " + " | ".join(cells) + " |")
+        lines.append("")
+    lines += ["![grids](grids.png)", "", "![best curves](best_curves.png)", "", "## Notes", "",
+              "- Single seed per configuration; no repeat runs, so no error bars. A prior repeat of the default d8 "
+              "run differed by ~1e-4 nats/token (lr-variations task); differences of that order are noise.",
+              "- Per-module activation RMS in `norms.jsonl` pools padded positions too (sp1024/sp16384 batches carry "
+              "padding); weight and gradient norms are unaffected.",
+              "- The sp4096 1x, LR 3e-3, WD 0.1 run is the course default recipe on unchanged data."]
+    lines += resume_lines(events)
+    if len(commits) > 1:
+        lines += ["", f"Runs span {len(commits)} commits: {', '.join(commits)}."]
+    (out / "tokvocab_report.md").write_text("\n".join(lines) + "\n")
+    print(out / "tokvocab_report.md")
+
+
+if __name__ == "__main__":
+    main()
