@@ -102,7 +102,8 @@ def main():
     parser.add_argument("--lo", type=int, default=0)
     parser.add_argument("--lo-start", type=int, default=0)
     parser.add_argument("--idle-secs", type=int, default=600)
-    parser.add_argument("--steps", type=int, default=300)
+    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--smoke-il", action="store_true")
     args = parser.parse_args()
     chosen = [p for p in points() if args.only is None or name(*p) in args.only]
     if args.action == "list":
@@ -116,7 +117,7 @@ def main():
         if job is not None:
             print("retokenize", job.id, job.run_id, job.log, flush=True)
     elif args.action in ("smoke", "smoke-dry"):
-        job = submit_target(EXPT, "smoke", "ilc.smoke:run", smoke_args(args.steps), A100_LO,
+        job = submit_target(EXPT, "smoke", "ilc.smoke:run", smoke_args(args.steps), A100_IL if args.smoke_il else A100_LO,
                             dry_run=args.action == "smoke-dry")
         if job is not None:
             print("smoke", job.id, job.run_id, job.log, flush=True)
