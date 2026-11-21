@@ -89,6 +89,28 @@ class RetokenizeTests(unittest.TestCase):
         self.assertEqual(again, [1] + plain)
 
 
+class FitTests(unittest.TestCase):
+    def test_quadratic_fit_recovers_interior_and_flags_edge_optimum(self):
+        from ilc.sweeps import tokvocab as tv
+        from ilc.sweeps.tokvocab_report import fit_cell
+
+        def cell(x0, y0):
+            return [dict(complete=True, lr=lr, wd=wd,
+                         bpb=1.0 + 0.3 * (math.log10(lr) - x0) ** 2 + 0.1 * (math.log10(wd) - y0) ** 2
+                         + 0.05 * (math.log10(lr) - x0) * (math.log10(wd) - y0))
+                    for lr in tv.LRS for wd in tv.WDS]
+
+        inside = fit_cell(cell(-2.4, -0.7), 'bpb')
+        self.assertAlmostEqual(inside['log_lr'], -2.4, places=6)
+        self.assertAlmostEqual(inside['log_wd'], -0.7, places=6)
+        self.assertAlmostEqual(inside['opt'], 1.0, places=6)
+        self.assertEqual(inside['flag'], '')
+        edge = fit_cell(cell(-1.5, -0.5), 'bpb')
+        self.assertIn('LR* outside grid', edge['flag'])
+        partial = fit_cell(cell(-2.4, -0.7)[:5], 'bpb')
+        self.assertIn('only 5/9', partial['flag'])
+
+
 class NativeTests(unittest.TestCase):
     def test_cpu_run_masks_pads_and_reports_bpb(self):
         with tempfile.TemporaryDirectory() as tmp:

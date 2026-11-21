@@ -86,12 +86,16 @@ def fits(rows):
             cell = [r for r in rows if r["vocab"] == vocab and r["mult"] == mult]
             done = [r for r in cell if r["complete"]]
             f = fit_cell(cell, "bpb")
-            scale = None
+            root = tv.expand(tv.data_dir(vocab))
+            offsets = np.load(root / "train" / "offsets.npy", mmap_mode="r")
+            val_offsets = np.load(root / "val" / "offsets.npy")
+            val_bytes = int(np.load(root / "val" / "row_bytes.npy").astype(np.int64).sum())
+            val_rows = len(val_offsets) - 1
+            scale = (int(val_offsets[-1]) - val_rows) / (val_bytes * math.log(2))
+            f["train_tokens"] = int(offsets[tv.rows(mult)])
             if done:
                 d = done[0]["data"]
-                scale = d["val_targets"] / (d["val_bytes"] * math.log(2))
-                f["train_tokens"] = d["train_tokens"]
-                f["train_bytes"] = d["train_bytes"]
+                assert d["train_tokens"] == f["train_tokens"] and d["val_bytes"] == val_bytes
             f.update(vocab=vocab, mult=mult, rows=tv.rows(mult), scale=scale,
                      opt_loss=f["opt"] / scale if "opt" in f and scale else None)
             table.append(f)
