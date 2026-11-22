@@ -4,7 +4,8 @@ import itertools
 import sys
 
 from ilc import queue as q
-from ilc.submit import A100_IL, A100_LO, MARLOWE, MARLOWE_1GPU, ROOT, data_dir, run_args, submit_target, submit_worker
+from ilc.submit import (A100_IL, A100_LO, MARLOWE, MARLOWE_1GPU, MARLOWE_8GPU, ROOT, data_dir, run_args, submit_target,
+                        submit_worker)
 from ilc.sweeps import tokdepth as td
 from ilc.sweeps import tokvocab as tv
 
@@ -91,6 +92,7 @@ def cli(m):
     parser.add_argument("--probe-compile", default="default")
     parser.add_argument("--holds", nargs="*", default=[])
     parser.add_argument("--epochs", nargs="*", type=int, default=[1, 4])
+    parser.add_argument("--kind", choices=["1gpu", "batch8"], default="1gpu")
     args = parser.parse_args()
     expt = m.EXPT
     if args.action == "list":
@@ -113,9 +115,15 @@ def cli(m):
                 moved += 1
         print("moved to marlowe", moved)
     elif args.action in ("marlowe-workers", "marlowe-workers-dry"):
+        k = args.pack
+        if args.kind == "batch8":
+            card = dataclasses.replace(MARLOWE_8GPU, ntasks=8 * k, cpus_per_task=max(1, 14 // k))
+        else:
+            card = packed(MARLOWE_1GPU, k) if k > 1 else MARLOWE_1GPU
         for hold in args.holds:
-            job = submit_worker(expt, MARLOWE_1GPU, label=f"m{hold}", inside=hold, idle_secs=120,
-                                dry_run=args.action == "marlowe-workers-dry", cluster=MARLOWE)
+            job = submit_worker(expt, card, label=f"m{hold}", inside=hold, idle_secs=120,
+                                dry_run=args.action == "marlowe-workers-dry", cluster=MARLOWE,
+                                setup=("pixi install",) if card.ranks > 1 else ())
             if job is not None:
                 print(f"worker-m{hold}", job.id, job.run_id, job.log, flush=True)
     elif args.action in ("probe", "probe-dry"):
