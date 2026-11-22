@@ -54,13 +54,13 @@ def runs_dir(expt=EXPT):
 def status(m):
     counts = {}
     for p in m.points():
-        run = runs_dir(m.EXPT) / name(*p)
+        run = runs_dir(m.EXPT) / getattr(m, 'name', name)(*p)
         last = tv.last_line(run / "evals.jsonl")
         attempt = tv.last_line(run / "attempts.jsonl")
         state = "done" if (run / "result.pkl").exists() else (attempt or {}).get("event", "none")
         counts[state] = counts.get(state, 0) + 1
         step = f"{last['step']}/{last['total_steps']} val {last['val_loss']:.4f}" if last else "-"
-        print(f"{name(*p):44s} {state:8s} {step}")
+        print(f"{getattr(m, 'name', name)(*p):44s} {state:8s} {step}")
     print(counts)
 
 
@@ -97,14 +97,15 @@ def cli(m):
     expt = m.EXPT
     if args.action == "list":
         for p in m.points():
-            print(name(*p), "steps", steps(p))
+            print(getattr(m, "name", name)(*p), "steps", getattr(m, "steps", steps)(p))
     elif args.action == "status":
         status(m)
     elif args.action == "enqueue":
         for k, p in enumerate(m.points()):
-            added = q.enqueue(m.QUEUE, args.priority + k, name(*p), "ilc.native:execute",
-                              run_args(expt, overrides(*p, **getattr(m, "EXTRA", {})), NORMS_EVERY, data_dir(p[0])))
-            print(name(*p), "enqueued" if added else "already queued", flush=True)
+            nm, ov = getattr(m, "name", name), getattr(m, "overrides", overrides)
+            added = q.enqueue(m.QUEUE, args.priority + k, nm(*p), "ilc.native:execute",
+                              run_args(expt, ov(*p, **getattr(m, "EXTRA", {})), NORMS_EVERY, data_dir(p[0])))
+            print(nm(*p), "enqueued" if added else "already queued", flush=True)
     elif args.action == "marlowe-split":
         queue = tv.expand(m.QUEUE)
         (queue / "marlowe").mkdir(exist_ok=True)
