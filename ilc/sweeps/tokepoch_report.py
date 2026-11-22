@@ -300,6 +300,67 @@ def plot_power_laws(laws, floors, out):
     plt.close(fig)
 
 
+EXTRAPOLATE = 10
+
+
+def plot_scaling_per_epoch(laws, floors, out):
+    shared = {f["group"]: f for f in floors}
+    names = []
+    for ep in te.EPOCHS:
+        fl = shared.get(f"{ep} ep, shared across tokenizers")
+        curves = [f for f in laws if f["epochs"] == ep]
+        if fl is None or not curves:
+            continue
+        fig, ax = plt.subplots(figsize=(9, 6), facecolor=INK["surface"])
+        n_all = sorted({x for f in curves for x in f["n"]})
+        lo_n, hi_n = min(n_all), max(n_all)
+        for f in sorted(curves, key=lambda f: f["vocab"]):
+            k = fl["curves"].index((f["kind"], f["vocab"]))
+            amp, alpha = fl["amplitude"][k], fl["alpha"][k]
+            color = VOCAB_COLOR[f["vocab"]]
+            seen = np.geomspace(lo_n, hi_n, 60)
+            ahead = np.geomspace(hi_n, hi_n * EXTRAPOLATE, 60)
+            ax.plot(seen, fl["e"] + amp * seen ** -alpha, color=color, linewidth=2,
+                    label=f"sp{f['vocab']}: α {alpha:.3f} (range {fl['alpha_lo'][k]:.2f}-{fl['alpha_hi'][k]:.2f})")
+            ax.plot(ahead, fl["e"] + amp * ahead ** -alpha, color=color, linewidth=2, linestyle=(0, (4, 3)))
+            ax.plot(f["n"], f["loss"], "o", color=color, markersize=8, markeredgecolor=INK["surface"],
+                    markeredgewidth=2)
+        top = max(max(f["loss"]) for f in curves)
+        low = max(fl["e"] - 0.12, fl["lo"] - 0.03) if fl["lo"] > 0 else fl["e"] - 0.12
+        ax.axhspan(max(fl["lo"], low - 1), fl["hi"], color=INK["grid"], alpha=0.6, linewidth=0)
+        ax.axhline(fl["e"], color=INK["secondary"], linewidth=1.5, linestyle=(0, (6, 3)))
+        note = "not constrained by these points" if fl["lo"] <= 0 else ""
+        ax.annotate(f"asymptote E = {fl['e']:.3f} bits/byte; 95% range {fl['lo']:.2f}-{fl['hi']:.2f} (shaded)"
+                    + (f", {note}" if note else ""), (0.02, fl["e"]), xycoords=("axes fraction", "data"),
+                    textcoords="offset points", xytext=(0, 5), fontsize=8, color=INK["secondary"])
+        ax.axvline(hi_n, color=INK["axis"], linewidth=1)
+        ax.annotate("measured  |  extrapolated", (hi_n, top + 0.01), textcoords="offset points", xytext=(0, 0),
+                    ha="center", fontsize=8, color=INK["muted"])
+        ax.set_xscale("log")
+        ax.set_xlim(lo_n / 1.15, hi_n * EXTRAPOLATE * 1.1)
+        ax.set_ylim(low, top + 0.03)
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%g"))
+        ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ax.set_xticks([4, 10, 30, 100, 300])
+        depth_axis = ax.secondary_xaxis("top")
+        depth_axis.set_xticks(n_all)
+        depth_axis.set_xticklabels([f"d{d}" for d in curves[0]["depths"]], fontsize=8, color=INK["secondary"])
+        depth_axis.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+        depth_axis.tick_params(length=0)
+        ax.set_xlabel("non-embedding parameters (M)")
+        ax.set_ylabel("final val bits per byte (best grid run)")
+        ax.set_title(f"{ep} epoch{'s' if ep > 1 else ''} over 30,000 rows: L = E + A N^-α, E shared across "
+                     "tokenizers", fontsize=10, pad=22)
+        ax.legend(frameon=False, fontsize=9, labelcolor=INK["secondary"], loc="upper right")
+        style(ax)
+        fig.tight_layout()
+        name = f"scaling_e{ep}.png"
+        fig.savefig(out / name, dpi=150)
+        plt.close(fig)
+        names.append((ep, name))
+    return names
+
+
 def plot_grids(cells, out, key, depth, fname, title):
     sub = [c for c in cells if c["depth"] == depth]
     fig, axes = plt.subplots(len(te.VOCABS), len(te.EPOCHS), figsize=(13, 9.5), facecolor=INK["surface"])
@@ -573,6 +634,16 @@ def main():
                      f"{f['rms']:.4f} | " + ", ".join(f"{a:.3f}" for a in f["alpha"]) + " | "
                      + ", ".join(f"{a:.3f}" for a in f["alpha_lo"]) + " | "
                      + ", ".join(f"{a:.3f}" for a in f["alpha_hi"]) + " |")
+    per_epoch = plot_scaling_per_epoch(laws, floors, out)
+    if per_epoch:
+        lines += ["", "### Loss vs parameters with the asymptote, one plot per epoch count", "",
+                  "Points: best grid run per depth (labelled on the top axis). Curves: E + A x N^-α with one E per epoch "
+                  "count shared by the three tokenizers (the 'shared across tokenizers' rows above), solid over the "
+                  f"measured depths and dashed for a {EXTRAPOLATE}x extrapolation in N. Dashed horizontal line: the "
+                  "fitted asymptote E; shaded band: its 95% profile range. Legend α ranges are α at the two ends of the "
+                  "E range. Per-tokenizer asymptotes are not identified by five points each, so E is shared; at fixed "
+                  "data the asymptote is the entropy plus a data-limited term, which could differ by tokenizer.", ""]
+        lines += [f"![{ep} epochs](scaling_e{ep}.png)" for ep, _ in per_epoch]
     lines += ["", "## LR x WD diagonals", "",
               "Best final bits per byte among the runs on each diagonal LR x WD = const (grid points are half a decade "
               "apart, so each diagonal holds 1-4 runs). 'T x LR x WD' uses the best diagonal and T = total steps. "
