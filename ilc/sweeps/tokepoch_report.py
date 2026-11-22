@@ -241,7 +241,7 @@ def plot_diagonals(cells, out):
                 ax.set_xlabel("LR x WD")
             if j == 0:
                 ax.set_ylabel("final val bits per byte")
-            ax.legend(frameon=False, fontsize=7, labelcolor=INK["secondary"])
+            ax.get_legend_handles_labels()[0] and ax.legend(frameon=False, fontsize=7, labelcolor=INK["secondary"])
             style(ax)
     fig.tight_layout()
     fig.savefig(out / "diagonals.png", dpi=150)
@@ -271,7 +271,7 @@ def plot_summary(cells, out):
             ax.set_xlabel("non-embedding parameters")
             if j == 0:
                 ax.set_ylabel(ylab)
-            ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
+            ax.get_legend_handles_labels()[0] and ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
             style(ax)
         axes[1][j].set_yscale("log")
     fig.tight_layout()
@@ -350,14 +350,16 @@ def main():
         for ep in te.EPOCHS:
             vals = []
             for d in DEPTHS:
-                b = best_run(find(cells, d, v, ep))
-                vals.append(f"{b['bpb']:.4f} ({b['lr']:g}, {b['wd']:g})" if b else "—")
+                c = find(cells, d, v, ep)
+                b = best_run(c)
+                part = "" if c["n"] == len(c["runs"]) else f" [{c['n']}/{len(c['runs'])} runs]"
+                vals.append(f"{b['bpb']:.4f} ({b['lr']:g}, {b['wd']:g}){part}" if b else "—")
             lines.append(f"| sp{v} | {ep} | " + " | ".join(vals) + " |")
     ranks = []
     for d in DEPTHS:
         for ep in te.EPOCHS:
             bs = [(best_run(find(cells, d, v, ep)), v) for v in te.VOCABS]
-            if all(b for b, _ in bs):
+            if all(find(cells, d, v, ep)["n"] == len(find(cells, d, v, ep)["runs"]) for v in te.VOCABS):
                 ranks.append(f"d{d} {ep} ep: " + " < ".join(f"sp{v}" for b, v in sorted(bs, key=lambda x: x[0]["bpb"])))
     if ranks:
         lines += ["", "Tokenizer order (best first) per depth and epoch count: " + "; ".join(ranks) + "."]
