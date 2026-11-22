@@ -11,7 +11,9 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
+import matplotlib.lines
 import matplotlib.pyplot as plt
+import matplotlib.ticker
 import numpy as np
 
 from ilc.sweeps import tokepoch as te
@@ -19,7 +21,8 @@ from ilc.sweeps import tokepochd as ted
 from ilc.sweeps import tokvocab as tv
 from ilc.sweeps.tokdepth_report import param_counts
 from ilc.sweeps.tokgrid_report import fit_cell
-from ilc.sweeps.tokvocab_report import INK, SEQ, VOCAB_COLOR, fmt, fmt_g, git, read_jsonl, style, write_csv
+from ilc.sweeps.tokvocab_report import (INK, SEQ, VOCAB_COLOR, fmt, fmt_g, git, predict_power_law, read_jsonl,
+                                        saturating_power_law, style, write_csv)
 
 WD_SHADE = {0.1: 0.25, 0.3: 0.45, 1.0: 0.65, 3.0: 0.85, 10.0: 1.0}
 POOR_RMS = 0.01
@@ -136,6 +139,165 @@ def reference_depth(fits_csv):
             if r["opt"]:
                 out[(int(r["vocab"]), int(r["depth"]))] = float(r["opt"])
     return out
+
+
+def depth_rows(fits_csv):
+    if not (fits_csv and Path(fits_csv).exists()):
+        return []
+    return [dict(vocab=int(r["vocab"]), depth=int(r["depth"]), nonemb=float(r["nonemb_params"]),
+                 opt=float(r["opt"]) if r["opt"] else None, best=float(r["best"]) if r["best"] else None)
+            for r in csv.DictReader(open(fits_csv))]
+
+
+def pure_fit(n, loss):
+    x, y = np.log(n), np.log(loss)
+    slope, intercept = np.polyfit(x, y, 1)
+    resid = y - (slope * x + intercept)
+    dx = x - x.mean()
+    se = math.sqrt(resid @ resid / (len(x) - 2) / (dx @ dx)) if len(x) > 2 else None
+    pred = math.exp(intercept) * n ** slope
+    return dict(alpha=-slope, alpha_se=se, amplitude=math.exp(intercept),
+                rms=float(np.sqrt(np.mean((pred - loss) ** 2))))
+
+
+def law(n, loss):
+    n, loss = np.asarray(n, dtype=float), np.asarray(loss, dtype=float)
+    local = [-(math.log(loss[k + 1]) - math.log(loss[k])) / (math.log(n[k + 1]) - math.log(n[k]))
+             for k in range(len(n) - 1)]
+    try:
+        sat = saturating_power_law(n, loss)
+        sat["rms"] = float(np.sqrt(np.mean((predict_power_law(sat, n) - loss) ** 2)))
+    except ValueError as e:
+        sat = dict(error=str(e))
+    return dict(n=n.tolist(), loss=loss.tolist(), pure=pure_fit(n, loss), local=local, saturating=sat)
+
+
+def power_laws(cells, drows):
+    out = []
+    for ep in te.EPOCHS:
+        for v in te.VOCABS:
+            cs = sorted((c for c in cells if c["vocab"] == v and c["epochs"] == ep and c["n"] == len(c["runs"])),
+                        key=lambda c: c["depth"])
+            if len(cs) >= 3:
+                out.append(dict(kind=f"{ep} ep", epochs=ep, vocab=v, depths=[c["depth"] for c in cs],
+                                **law([nonemb(v, c["depth"]) / 1e6 for c in cs], [best_run(c)["bpb"] for c in cs])))
+    for key, label in (("best", "1x unique, best grid run"), ("opt", "1x unique, fitted L*")):
+        for v in te.VOCABS:
+            rs = sorted((r for r in drows if r["vocab"] == v and r[key] is not None and r["depth"] in DEPTHS),
+                        key=lambda r: r["depth"])
+            if len(rs) >= 3:
+                out.append(dict(kind=label, epochs=None, vocab=v, depths=[r["depth"] for r in rs],
+                                **law([r["nonemb"] / 1e6 for r in rs], [r[key] for r in rs])))
+    return out
+
+
+ALPHAS = np.geomspace(0.003, 3.0, 700)
+
+
+def t_crit(df, q=0.975):
+    xs = np.linspace(0, 400, 800001)
+    pdf = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2)) / math.sqrt(df * math.pi) \
+        * (1 + xs ** 2 / df) ** (-(df + 1) / 2)
+    cdf = 0.5 + np.concatenate(([0.0], np.cumsum((pdf[1:] + pdf[:-1]) / 2 * np.diff(xs))))
+    return float(np.interp(q, cdf, xs))
+
+
+def fit_given_floor(n, loss, e):
+    best = None
+    y = loss - e
+    for a in ALPHAS:
+        b = n ** -a
+        amp = float(b @ y / (b @ b))
+        if amp <= 0:
+            continue
+        sse = float(((amp * b - y) ** 2).sum())
+        if best is None or sse < best[0]:
+            best = (sse, amp, float(a))
+    return best
+
+
+def floor_profile(curves, steps=300):
+    top = min(min(c["loss"]) for c in curves) - 1e-3
+    rows = []
+    for e in np.linspace(0.0, top, steps):
+        fits = [fit_given_floor(np.array(c["n"]), np.array(c["loss"]), e) for c in curves]
+        if all(fits):
+            rows.append((float(e), sum(f[0] for f in fits), fits))
+    k = min(range(len(rows)), key=lambda i: rows[i][1])
+    npts = sum(len(c["n"]) for c in curves)
+    dof = npts - (2 * len(curves) + 1)
+    thr = rows[k][1] * (1 + t_crit(dof) ** 2 / dof)
+    inside = [i for i, r in enumerate(rows) if r[1] <= thr]
+    lo, hi = rows[inside[0]], rows[inside[-1]]
+    return dict(e=rows[k][0], lo=lo[0], hi=hi[0], top=top, dof=dof, rms=math.sqrt(rows[k][1] / npts),
+                alpha=[f[2] for f in rows[k][2]], amplitude=[f[1] for f in rows[k][2]],
+                alpha_lo=[f[2] for f in lo[2]], alpha_hi=[f[2] for f in hi[2]],
+                curves=[(c["kind"], c["vocab"]) for c in curves])
+
+
+def floor_fits(laws):
+    dc = [f for f in laws if f["epochs"] is not None]
+    uq = [f for f in laws if f["kind"] == "1x unique, best grid run"]
+    groups = [(f"{f['kind']} sp{f['vocab']} alone", [f]) for f in dc + uq]
+    groups += [(f"{ep} ep, shared across tokenizers", [f for f in dc if f["epochs"] == ep]) for ep in te.EPOCHS]
+    groups += [("all 9 data-constrained curves, shared", dc), ("1x unique, shared across tokenizers", uq)]
+    return [dict(group=g, **floor_profile(cs)) for g, cs in groups if cs]
+
+
+def plot_power_laws(laws, floors, out):
+    fig, axes = plt.subplots(2, len(te.EPOCHS), figsize=(16, 9.6), facecolor=INK["surface"])
+    shared = {f["group"]: f for f in floors}
+    uq_floor = shared.get("1x unique, shared across tokenizers")
+    for j, ep in enumerate(te.EPOCHS):
+        ep_floor = shared.get(f"{ep} ep, shared across tokenizers")
+        for v in te.VOCABS:
+            color = VOCAB_COLOR[v]
+            for f, fl, kw, lab in ((next((f for f in laws if f["epochs"] == ep and f["vocab"] == v), None), ep_floor,
+                                    dict(alpha=1.0, linestyle="-"), f"sp{v}, {ep} ep"),
+                                   (next((f for f in laws if f["kind"] == "1x unique, best grid run" and f["vocab"] == v),
+                                         None), uq_floor, dict(alpha=0.45, linestyle=(0, (4, 3))), f"sp{v}, 1x unique")):
+                if f is None:
+                    continue
+                n = np.array(f["n"])
+                grid = np.geomspace(n.min(), n.max(), 50)
+                p = f["pure"]
+                axes[0][j].plot(n, f["loss"], "o", color=color, markersize=7, alpha=kw["alpha"])
+                axes[0][j].plot(grid, p["amplitude"] * grid ** -p["alpha"], color=color, linewidth=2,
+                                label=f"{lab}: α {p['alpha']:.3f}", **kw)
+                if fl is not None:
+                    k = fl["curves"].index((f["kind"], v))
+                    axes[1][j].plot(n, f["loss"], "o", color=color, markersize=7, alpha=kw["alpha"])
+                    axes[1][j].plot(grid, fl["e"] + fl["amplitude"][k] * grid ** -fl["alpha"][k], color=color,
+                                    linewidth=2, label=f"{lab}: α {fl['alpha'][k]:.3f}", **kw)
+        for fl, ls, name in ((ep_floor, "-", f"{ep} ep"), (uq_floor, (0, (4, 3)), "1x unique")):
+            if fl is not None:
+                axes[1][j].axhline(fl["e"], color=INK["muted"], linestyle=ls, linewidth=1)
+                axes[1][j].annotate(f"E {name} {fl['e']:.3f} (95% {fl['lo']:.2f}-{fl['hi']:.2f})", (0.02, fl["e"]),
+                                    xycoords=("axes fraction", "data"), textcoords="offset points", xytext=(0, 3),
+                                    fontsize=7, color=INK["secondary"])
+        for i, (ax, title) in enumerate(((axes[0][j], "pure power law A N^-α (log-log)"),
+                                         (axes[1][j], "with noise floor E + A N^-α, E shared across tokenizers"))):
+            ax.set_xscale("log")
+            if i == 0:
+                ax.set_yscale("log")
+                ax.yaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%.2f"))
+                ax.yaxis.set_minor_formatter(matplotlib.ticker.FormatStrFormatter("%.2f"))
+            ax.xaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%g"))
+            ax.xaxis.set_minor_formatter(matplotlib.ticker.FormatStrFormatter("%g"))
+            ax.set_xlabel("non-embedding parameters (M)")
+            ax.set_title(f"{ep} epoch{'s' if ep > 1 else ''}: {title}", fontsize=9)
+            style(ax)
+    axes[0][0].set_ylabel("final val bits per byte (log)")
+    axes[1][0].set_ylabel("final val bits per byte")
+    handles = [matplotlib.lines.Line2D([], [], color=VOCAB_COLOR[v], linewidth=2, marker="o", label=f"sp{v}")
+               for v in te.VOCABS]
+    handles += [matplotlib.lines.Line2D([], [], color=INK["secondary"], linewidth=2, label="data-constrained (30,000 rows)"),
+                matplotlib.lines.Line2D([], [], color=INK["secondary"], linewidth=2, alpha=0.45, linestyle=(0, (4, 3)),
+                                        label="1x unique data, batch 64 (depth sweep)")]
+    fig.legend(handles=handles, loc="lower center", ncol=5, frameon=False, fontsize=9, labelcolor=INK["secondary"])
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.savefig(out / "power_law.png", dpi=150)
+    plt.close(fig)
 
 
 def plot_grids(cells, out, key, depth, fname, title):
@@ -376,7 +538,42 @@ def main():
             parts.append("d8 at 0.5x unique: " + ", ".join(f"sp{v} {fmt(ref.get((v, 0.5)))}" for v in te.VOCABS))
         lines += ["", "Reference, single pass over unique data at batch 64 (fitted optima, bits per byte): "
                   + ". ".join(parts) + ". 16 epochs here = 0.8x of the default token count, repeated."]
-    lines += ["", "![summary](summary.png)", "", "## LR x WD diagonals", "",
+    laws = power_laws(cells, depth_rows(args.depth_fits))
+    (out / "scaling.json").write_text(json.dumps(laws, indent=1) + "\n")
+    lines += ["", "![summary](summary.png)", "", "## Power law in non-embedding parameters", "",
+              "L = A x N^-α fitted by least squares on log L vs log N over the complete cells, N = non-embedding "
+              "parameters in millions (the same at a depth for every tokenizer), L = final val bits per byte of the best "
+              "grid run. ± is the standard error of the log-log slope (residual scatter, n - 2 degrees of freedom; single "
+              "seed per point, so seed noise enters only through that scatter). 'local α' is the slope between "
+              "neighbouring depths. 'with floor' is E + A x N^-α (E constrained to [0, min L]); with 5 points E is "
+              "weakly identified. The 1x unique-data rows refit the depth sweep (batch 64, one pass over 600,000 rows) "
+              "the same way, from its best grid runs and from its fitted L*.", "",
+              "| data | tokenizer | depths | α ± se | A | rms | local α | with floor: E, α, rms |",
+              "|---|---|---|---|---|---|---|---|"]
+    for f in laws:
+        p, s = f["pure"], f["saturating"]
+        sat = (f"{s['offset']:.3f}, {s['exponent']:.3f}, {s['rms']:.4f}" if "offset" in s else s.get("error", "—"))
+        lines.append(f"| {f['kind']} | sp{f['vocab']} | d{f['depths'][0]}-d{f['depths'][-1]} | "
+                     f"{p['alpha']:.4f} ± {p['alpha_se']:.4f} | {p['amplitude']:.4f} | {p['rms']:.4f} | "
+                     + ", ".join(f"{a:.3f}" for a in f["local"]) + f" | {sat} |")
+    floors = floor_fits(laws)
+    plot_power_laws(laws, floors, out)
+    (out / "floor_fits.json").write_text(json.dumps(floors, indent=1) + "\n")
+    lines += ["", "![power law](power_law.png)", "", "## Noise floor: L = E + A x N^-α", "",
+              "E is profiled on a grid from 0 to just below the lowest loss in the group; at each E every curve gets its "
+              "own A and α by least squares in L. 'Shared' groups use one E for all their curves. The range is the 95% "
+              "profile interval for E: SSE(E) <= SSE_min x (1 + F(1, dof) / dof), dof = points - (2 x curves + 1). "
+              "α is listed per curve at the best E and at both ends of the E range (curve order as in the group name: "
+              "sp1024, sp4096, sp16384). At fixed data a curve's floor is the entropy plus a data-limited term, so "
+              "curves at different epoch counts need not share E.", "",
+              "| fit | E* | 95% range of E (upper limit = min L) | dof | rms | α at E* | α at low end | α at high end |",
+              "|---|---|---|---|---|---|---|---|"]
+    for f in floors:
+        lines.append(f"| {f['group']} | {f['e']:.3f} | {f['lo']:.3f} - {f['hi']:.3f} ({f['top']:.3f}) | {f['dof']} | "
+                     f"{f['rms']:.4f} | " + ", ".join(f"{a:.3f}" for a in f["alpha"]) + " | "
+                     + ", ".join(f"{a:.3f}" for a in f["alpha_lo"]) + " | "
+                     + ", ".join(f"{a:.3f}" for a in f["alpha_hi"]) + " |")
+    lines += ["", "## LR x WD diagonals", "",
               "Best final bits per byte among the runs on each diagonal LR x WD = const (grid points are half a decade "
               "apart, so each diagonal holds 1-4 runs). 'T x LR x WD' uses the best diagonal and T = total steps. "
               "'Along the best diagonal' lists every run on it as LR / WD: bits per byte.", "",
