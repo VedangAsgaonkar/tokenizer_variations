@@ -84,6 +84,7 @@ class TrainConfig:
     wandb_online: bool = True
     local_metrics: bool = False
     pad_token_id: int | None = None
+    eval_batch_size: int | None = None
     force_run: bool = False
     data_seed: int | None = DEFAULT_DATA_SEED
     model_seed: int | None = 42
@@ -665,7 +666,7 @@ def train(config):
         train_batches = PermutedBatches(train_batches, config.batch_order_seed)
 
     val_batches = {
-        split: create_batches(val_dataset[split], micro_batch_size)
+        split: create_batches(val_dataset[split], config.eval_batch_size or micro_batch_size)
         for split in val_dataset.keys()
     }
     steps_per_epoch = len(train_batches) // config.num_micro_batches
@@ -703,6 +704,7 @@ def train(config):
         "model_name": base_model.config.name,
         "model_config": base_model.config.to_dict(),
         "batch_size": config.batch_size,
+        "eval_batch_size": config.eval_batch_size,
         "num_epochs": float(config.num_epochs),
         "optim_lr": config.learning_rate,
         "total_steps": total_steps,

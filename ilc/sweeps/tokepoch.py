@@ -101,7 +101,7 @@ def cli(m):
     elif args.action == "enqueue":
         for k, p in enumerate(m.points()):
             added = q.enqueue(m.QUEUE, args.priority + k, name(*p), "ilc.native:execute",
-                              run_args(expt, overrides(*p), NORMS_EVERY, data_dir(p[0])))
+                              run_args(expt, overrides(*p, **getattr(m, "EXTRA", {})), NORMS_EVERY, data_dir(p[0])))
             print(name(*p), "enqueued" if added else "already queued", flush=True)
     elif args.action == "marlowe-split":
         queue = tv.expand(m.QUEUE)

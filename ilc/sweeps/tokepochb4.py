@@ -13,6 +13,7 @@ LRS = (3e-4, 1e-3, 3e-3)
 WDS = (0.1, 0.3, 1.0, 3.0)
 QUEUE = f"{ROOT}/{EXPT}/queue"
 PROBE = (4096, 1, 1e-3, 0.3, 4, BATCH)
+EXTRA = dict(eval_batch_size=64)
 
 
 def points():

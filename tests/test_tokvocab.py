@@ -72,6 +72,23 @@ class RaggedTests(unittest.TestCase):
                 prefix.shuffle(7)
 
 
+class EvalBatchTests(unittest.TestCase):
+    def test_eval_loss_is_token_weighted_so_batch_size_does_not_change_it(self):
+        from types import SimpleNamespace
+
+        from modeling import AutoregressiveLM
+        from train import evaluate
+        torch.manual_seed(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            ragged_split(Path(tmp) / 'val', [5, 9, 3, 17, 4, 6, 12, 2, 8], pad_multiple=8)
+            ds = load_preprocessed_token_dataset(Path(tmp) / 'val')
+            model = AutoregressiveLM(TINY_MODEL)
+            cfg = SimpleNamespace(precision='fp32', pad_token_id=0)
+            losses = [evaluate(model, create_batches(ds, b), cfg, 'cpu').item() for b in (1, 2, 4, 9)]
+        for loss in losses[1:]:
+            self.assertAlmostEqual(loss, losses[0], places=5)
+
+
 @unittest.skipUnless(SP4096.exists(), 'course tokenizer not staged')
 class RetokenizeTests(unittest.TestCase):
     def test_identity_reencode_and_partial_utf8_edges(self):
