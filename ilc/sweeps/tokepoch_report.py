@@ -19,6 +19,7 @@ from ilc.sweeps.tokgrid_report import fit_cell
 from ilc.sweeps.tokvocab_report import INK, SEQ, VOCAB_COLOR, fmt, fmt_g, git, read_jsonl, style, write_csv
 
 WD_SHADE = {0.1: 0.25, 0.3: 0.45, 1.0: 0.65, 3.0: 0.85, 10.0: 1.0}
+POOR_RMS = 0.01
 
 
 def load():
@@ -66,6 +67,33 @@ def local_window(cell, key="bpb"):
 
 def joined(*parts):
     return "; ".join(p for p in parts if p)
+
+
+def product_exp(r):
+    return round(2 * math.log10(r["lr"] * r["wd"])) / 2
+
+
+PRODUCT_EXPS = sorted({product_exp(dict(lr=lr, wd=wd)) for lr in te.LRS for wd in te.WDS})
+
+
+def diagonals(cell, key="bpb"):
+    done = [r for r in cell["runs"] if r["complete"] and r.get(key) is not None]
+    by = {}
+    for r in done:
+        by.setdefault(product_exp(r), []).append(r)
+    mins = {e: min(r[key] for r in rs) for e, rs in by.items()}
+    if not mins:
+        return dict(mins={}, best=None, ridge=[])
+    best = min(mins, key=mins.get)
+    return dict(mins=mins, best=best, ridge=sorted(by[best], key=lambda r: r["lr"]))
+
+
+def training_code_diff(commits):
+    if len(commits) < 2:
+        return ""
+    base = commits[0]
+    paths = ["--", ".", ":(exclude)ilc/sweeps", ":(exclude)ilc/submit.py", ":(exclude)tests"]
+    return "\n".join(filter(None, (git("diff", "--stat", base, c, *paths) for c in commits[1:])))
 
 
 def reference_unique(fits_csv):
@@ -156,31 +184,34 @@ def plot_curves(cells, out):
 
 
 def plot_summary(cells, out):
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4), facecolor=INK["surface"])
+    fig, axes = plt.subplots(1, 1 + len(te.EPOCHS), figsize=(18, 4.2), facecolor=INK["surface"])
     for v in te.VOCABS:
         color = VOCAB_COLOR[v]
         cs = sorted((c for c in cells if c["vocab"] == v), key=lambda c: c["epochs"])
-        eps = [c["epochs"] for c in cs]
-        for key, style_kw, lab in (("opt", dict(linestyle="-"), "final"), ("best_opt", dict(linestyle=(0, (4, 3))), "best")):
-            ys = [c.get(key) for c in cs]
-            if any(y is not None for y in ys):
-                axes[0].plot([e for e, y in zip(eps, ys) if y is not None], [y for y in ys if y is not None], color=color,
-                             marker="o", linewidth=2, label=f"sp{v} {lab}", **style_kw)
-        for ax, key in ((axes[1], "lr_opt"), (axes[2], "wd_opt")):
-            pts = [(c["epochs"], c.get(key), "outside" in c.get("flag", "")) for c in cs if c.get(key) is not None]
-            if pts:
-                ax.plot([p[0] for p in pts], [p[1] for p in pts], color=color, linewidth=2, label=f"sp{v}")
-                for e, y, bad in pts:
-                    ax.plot([e], [y], marker="o", markersize=8, color=color,
-                            markerfacecolor=INK["surface"] if bad else color, markeredgewidth=2)
-    titles = ("Fitted optimal val bits/byte (solid: final loss; dashed: best during training)",
-              "Fitted LR* (final loss; hollow = outside grid)", "Fitted WD* (final loss; hollow = outside grid)")
-    for ax, title, ylab in zip(axes, titles, ("bits per byte", "LR*", "WD*")):
-        ax.set_xticks(te.EPOCHS)
-        ax.set_xlabel("epochs over 30,000 rows")
-        ax.set_ylabel(ylab)
-        ax.set_title(title, fontsize=9)
-        ax.legend(frameon=False, fontsize=7, labelcolor=INK["secondary"])
+        pts = [(c["epochs"], c["diag"]["mins"][c["diag"]["best"]]) for c in cs if c["diag"]["best"] is not None]
+        if pts:
+            axes[0].plot([p[0] for p in pts], [p[1] for p in pts], color=color, marker="o", markersize=8, linewidth=2,
+                         label=f"sp{v}")
+        for ax, c in zip(axes[1:], cs):
+            mins = c["diag"]["mins"]
+            xs = [e for e in PRODUCT_EXPS if e in mins]
+            ax.plot(xs, [mins[e] for e in xs], color=color, marker="o", markersize=8, linewidth=2, label=f"sp{v}")
+    axes[0].set_xscale("log", base=2)
+    axes[0].set_xticks(te.EPOCHS)
+    axes[0].set_xticklabels([str(e) for e in te.EPOCHS])
+    axes[0].set_xlabel("epochs over 30,000 rows")
+    axes[0].set_ylabel("final val bits per byte")
+    axes[0].set_title("Best grid run per cell", fontsize=9)
+    for ax, ep in zip(axes[1:], te.EPOCHS):
+        ax.set_xticks(PRODUCT_EXPS)
+        ax.set_xticklabels([f"{10 ** e:.0e}".replace("e-0", "e-") for e in PRODUCT_EXPS], fontsize=7)
+        ax.set_xlabel("LR x WD")
+        ax.set_title(f"{ep} epoch{'s' if ep > 1 else ''}: best run on each LR x WD diagonal", fontsize=9)
+        lows = [c["diag"]["mins"][c["diag"]["best"]] for c in cells if c["epochs"] == ep and c["diag"]["best"] is not None]
+        if lows:
+            ax.set_ylim(min(lows) - 0.02, min(lows) + 0.3)
+    for ax in axes:
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
         style(ax)
     fig.tight_layout()
     fig.savefig(out / "summary.png", dpi=150)
@@ -202,7 +233,10 @@ def main():
         bwin, bedge = local_window(c, "best_bpb")
         b = fit_cell(bwin)
         partial = "" if n_done == len(c["runs"]) else f"{n_done}/{len(c['runs'])} runs"
-        c.update(opt=f.get("opt"), lr_opt=f.get("lr"), wd_opt=f.get("wd"), flag=joined(partial, edge, f.get("flag", "")),
+        poor = f"fit rms > {POOR_RMS:g}: use the best grid run" if (f.get("rms") or 0) > POOR_RMS else ""
+        c.update(diag=diagonals(c), best_diag=diagonals(c, "best_bpb"))
+        c.update(opt=f.get("opt"), lr_opt=f.get("lr"), wd_opt=f.get("wd"),
+                 flag=joined(partial, edge, f.get("flag", ""), poor),
                  rms=f.get("rms"), best_grid=f.get("best"), best_grid_lr=f.get("best_lr"), best_grid_wd=f.get("best_wd"),
                  best_opt=b.get("opt"), best_lr_opt=b.get("lr"), best_wd_opt=b.get("wd"),
                  best_flag=joined(bedge, b.get("flag", "")), n=n_done, window_lrs=win["lrs"], window_wds=win["wds"])
@@ -232,7 +266,9 @@ def main():
         "then linear decay over the whole run, single seed. LR {3e-4, 1e-3, 3e-3, 1e-2} x WD {0.1, 0.3, 1, 3, 10} per "
         "(tokenizer, epochs) cell. Loss is val bits per byte on the usual 1,000 rows. Fits: quadratic in "
         "(log10 LR, log10 WD) over the 3x3 block of grid points around the best run in the cell (the full 4x5 surface is not quadratic: far corners sit 0.1-0.5 bits per byte above the optimum); 'final' uses the loss at the end of the run (the tuning target), "
-        "'best' the minimum over the 100 evaluations.",
+        "'best' the minimum over the 100 evaluations. Low loss lies along diagonals LR x WD = const (next section), "
+        f"which a 3x3 quadratic often misses: fits with rms > {POOR_RMS:g} are flagged, and there the best grid run "
+        "is the number to use.",
         "",
         "## Optima per cell",
         "",
@@ -250,6 +286,35 @@ def main():
                   "per byte: " + "; ".join(f"sp{v}: 0.5x {fmt(ref.get((v, 0.5)))}, 1x {fmt(ref.get((v, 1.0)))}"
                                             for v in te.VOCABS) + ". 16 epochs here = 0.8x of the default token count "
                   "(but repeated, and at batch 16)."]
+    lines += ["", "## LR x WD diagonals", "",
+              "Best final bits per byte among the runs on each diagonal LR x WD = const (grid points are half a decade "
+              "apart in both, so each diagonal holds 1-4 runs). 'T x LR x WD' uses the best diagonal and T = total "
+              "steps. 'Along the best diagonal' lists every run on it as LR / WD: bits per byte.", "",
+              "| tokenizer | epochs | " + " | ".join(f"{10 ** e:.0e}".replace("e-0", "e-") for e in PRODUCT_EXPS)
+              + " | best LR x WD | T x LR x WD | along the best diagonal |",
+              "|---|---|" + "---|" * len(PRODUCT_EXPS) + "---|---|---|"]
+    for c in cells:
+        d = c["diag"]
+        if d["best"] is None:
+            continue
+        T = next(r["total_steps"] for r in c["runs"] if r["complete"])
+        vals = [("**" + fmt(d["mins"][e]) + "**" if e == d["best"] else fmt(d["mins"][e])) if e in d["mins"] else "—"
+                for e in PRODUCT_EXPS]
+        lines.append(f"| sp{c['vocab']} | {c['epochs']} | " + " | ".join(vals) + f" | {10 ** d['best']:.0e} | "
+                     f"{T * 10 ** d['best']:.1f} | "
+                     + ", ".join(f"{r['lr']:g} / {r['wd']:g}: {r['bpb']:.4f}" for r in d["ridge"]) + " |")
+    same = all(c["diag"]["best"] == c["best_diag"]["best"] and
+               math.isclose(c["diag"]["mins"][c["diag"]["best"]], c["best_diag"]["mins"][c["best_diag"]["best"]])
+               for c in cells if c["diag"]["best"] is not None)
+    lines += ["", "On the best diagonal of every cell, the final loss " + ("equals" if same else "does not always equal")
+              + " the best loss during training" + (" (no overfitting at the tuned point)." if same else ".")]
+    gpus = sorted({r["provenance"]["gpu"] for r in done})
+    lines += ["", "## Hardware per cell", "", "| tokenizer | epochs | " + " | ".join(gpus) + " |",
+              "|---|---|" + "---|" * len(gpus)]
+    for c in cells:
+        rs = [r for r in c["runs"] if r["complete"]]
+        lines.append(f"| sp{c['vocab']} | {c['epochs']} | "
+                     + " | ".join(str(sum(r["provenance"]["gpu"] == g for r in rs)) for g in gpus) + " |")
     lines += ["", "![summary](summary.png)", "", "![curves](curves.png)", "", "![final grids](grids_final.png)", "",
               "![best grids](grids_best.png)", "", "## All runs (final / best-during-training bits per byte)", ""]
     for v in te.VOCABS:
@@ -278,10 +343,20 @@ def main():
                                  for r in rows],
               ["name", "vocab", "epochs", "lr", "wd", "complete", "loss", "bpb", "best_bpb", "best_step", "total_steps",
                "final_train", "node", "gpu", "commit", "job_id", "run_dir"])
-    (out / "cells.json").write_text(json.dumps([{k: v for k, v in c.items() if k != "runs"} for c in cells], indent=1,
-                                               default=float) + "\n")
+    (out / "cells.json").write_text(json.dumps(
+        [dict({k: v for k, v in c.items() if k not in ("runs", "diag", "best_diag")},
+              diag_mins={str(e): m for e, m in c["diag"]["mins"].items()}, diag_best=c["diag"]["best"]) for c in cells],
+        indent=1, default=float) + "\n")
+    commits = sorted({r["provenance"]["commit"] for r in done},
+                     key=lambda h: int(git("show", "-s", "--format=%ct", h) or 0))
+    diff = training_code_diff(commits)
     lines += ["## Notes", "", "- Single seed per run. Epochs replay the same batch order (no reshuffle).",
-              "- Batch 16 here vs batch 64 in the earlier sweeps, so the unique-data reference differs in batch size too."]
+              "- Batch 16 here vs batch 64 in the earlier sweeps, so the unique-data reference differs in batch size too.",
+              "- Mixed hardware (table above): H100 runs on Marlowe 1-GPU preempt holds, A100 runs on ILC. "
+              "Runs killed mid-training resumed from their checkpoint (see provenance.csv).",
+              "- Commits " + ", ".join(h[:7] for h in commits) + ": "
+              + ("training code identical (they differ only in ilc/sweeps, ilc/submit.py, tests)." if not diff
+                 else f"training code differs:\n\n```\n{diff}\n```")]
     (out / "tokepoch_report.md").write_text("\n".join(lines) + "\n")
     print(out / "tokepoch_report.md")
 
