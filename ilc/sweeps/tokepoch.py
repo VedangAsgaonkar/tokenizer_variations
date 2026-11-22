@@ -1,6 +1,7 @@
 import argparse
 import dataclasses
 import itertools
+import sys
 
 from ilc import queue as q
 from ilc.submit import A100_IL, A100_LO, MARLOWE, MARLOWE_1GPU, ROOT, data_dir, run_args, submit_target, submit_worker
@@ -19,20 +20,21 @@ NORMS_EVERY = 100
 QUEUE = f"{ROOT}/{EXPT}/queue"
 A100_INTERACTIVE = dataclasses.replace(A100_IL, qos="il-interactive", time="12:00:00")
 STEP_COST = {1024: 1.5, 4096: 1.0, 16384: 1.2}
+PROBE = (4096, 1, 1e-3, 0.3)
 
 
 def packed(resources, k):
     return dataclasses.replace(resources, ntasks=k, cpus_per_task=max(1, 14 // k))
 
 
-def name(vocab, epochs, lr, wd):
-    return f"sp{vocab}-d{DEPTH}-b{BATCH}-x0.05-e{epochs}-lr{lr:g}-wd{wd:g}"
+def name(vocab, epochs, lr, wd, depth=DEPTH):
+    return f"sp{vocab}-d{depth}-b{BATCH}-x0.05-e{epochs}-lr{lr:g}-wd{wd:g}"
 
 
-def overrides(vocab, epochs, lr, wd, **extra):
-    return dict(model_config=td.model_config(vocab, DEPTH), batch_size=BATCH, num_train_sequences=ROWS,
+def overrides(vocab, epochs, lr, wd, depth=DEPTH, **extra):
+    return dict(model_config=td.model_config(vocab, depth), batch_size=BATCH, num_train_sequences=ROWS,
                 num_epochs=float(epochs), learning_rate=lr, weight_decay=wd, pad_token_id=0, num_micro_batches=1,
-                torch_compile_mode="default", run_name=name(vocab, epochs, lr, wd), **extra)
+                torch_compile_mode="default", run_name=name(vocab, epochs, lr, wd, depth), **extra)
 
 
 def points():
@@ -40,14 +42,14 @@ def points():
     return sorted(grid, key=lambda p: (-p[1] * STEP_COST[p[0]], p[0], p[2], p[3]))
 
 
-def runs_dir():
-    return tv.expand(ROOT) / EXPT / "runs"
+def runs_dir(expt=EXPT):
+    return tv.expand(ROOT) / expt / "runs"
 
 
-def status():
+def status(m):
     counts = {}
-    for p in points():
-        run = runs_dir() / name(*p)
+    for p in m.points():
+        run = runs_dir(m.EXPT) / name(*p)
         last = tv.last_line(run / "evals.jsonl")
         attempt = tv.last_line(run / "attempts.jsonl")
         state = "done" if (run / "result.pkl").exists() else (attempt or {}).get("event", "none")
@@ -57,12 +59,12 @@ def status():
     print(counts)
 
 
-def probe_args(steps, ks):
-    return dict(out_root=f"{ROOT}/{EXPT}/probe", data_dir=data_dir(4096), norms_every=NORMS_EVERY, steps=steps, ks=list(ks),
-                overrides=overrides(4096, 1, 1e-3, 0.3))
+def probe_args(m, steps, ks):
+    return dict(out_root=f"{ROOT}/{m.EXPT}/probe", data_dir=data_dir(m.PROBE[0]), norms_every=NORMS_EVERY, steps=steps,
+                ks=list(ks), overrides=overrides(*m.PROBE))
 
 
-def main():
+def cli(m):
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["list", "status", "enqueue", "workers", "workers-dry", "probe", "probe-dry",
                                            "marlowe-split", "marlowe-workers", "marlowe-workers-dry"])
@@ -74,21 +76,23 @@ def main():
     parser.add_argument("--pack", type=int, default=1)
     parser.add_argument("--idle-secs", type=int, default=600)
     parser.add_argument("--probe-steps", type=int, default=940)
+    parser.add_argument("--probe-qos", choices=["il", "il-lo"], default="il")
     parser.add_argument("--holds", nargs="*", default=[])
     parser.add_argument("--epochs", nargs="*", type=int, default=[1, 4])
     args = parser.parse_args()
+    expt = m.EXPT
     if args.action == "list":
-        for p in points():
+        for p in m.points():
             print(name(*p), "steps", ROWS // BATCH * p[1])
     elif args.action == "status":
-        status()
+        status(m)
     elif args.action == "enqueue":
-        for k, p in enumerate(points()):
-            added = q.enqueue(QUEUE, args.priority + k, name(*p), "ilc.native:execute",
-                              run_args(EXPT, overrides(*p), NORMS_EVERY, data_dir(p[0])))
+        for k, p in enumerate(m.points()):
+            added = q.enqueue(m.QUEUE, args.priority + k, name(*p), "ilc.native:execute",
+                              run_args(expt, overrides(*p), NORMS_EVERY, data_dir(p[0])))
             print(name(*p), "enqueued" if added else "already queued", flush=True)
     elif args.action == "marlowe-split":
-        queue = tv.expand(QUEUE)
+        queue = tv.expand(m.QUEUE)
         (queue / "marlowe").mkdir(exist_ok=True)
         moved = 0
         for path in sorted((queue / "pending").glob("*.json")):
@@ -98,13 +102,14 @@ def main():
         print("moved to marlowe", moved)
     elif args.action in ("marlowe-workers", "marlowe-workers-dry"):
         for hold in args.holds:
-            job = submit_worker(EXPT, MARLOWE_1GPU, label=f"m{hold}", inside=hold, idle_secs=120,
+            job = submit_worker(expt, MARLOWE_1GPU, label=f"m{hold}", inside=hold, idle_secs=120,
                                 dry_run=args.action == "marlowe-workers-dry", cluster=MARLOWE)
             if job is not None:
                 print(f"worker-m{hold}", job.id, job.run_id, job.log, flush=True)
     elif args.action in ("probe", "probe-dry"):
-        job = submit_target(EXPT, "pack-probe", "ilc.pack_probe:run", probe_args(args.probe_steps, (1, 2, 3, 4)),
-                            packed(A100_IL, 1), dry_run=args.action == "probe-dry")
+        card = A100_IL if args.probe_qos == "il" else A100_LO
+        job = submit_target(expt, "pack-probe", "ilc.pack_probe:run", probe_args(m, args.probe_steps, (1, 2, 3, 4)),
+                            packed(card, 1), dry_run=args.action == "probe-dry")
         if job is not None:
             print("probe", job.id, job.run_id, job.log, flush=True)
     else:
@@ -115,10 +120,10 @@ def main():
             [(f"int{tag}{i}", packed(A100_INTERACTIVE, k)) for i in range(args.interactive)] + \
             [(f"lo{tag}{i}", packed(A100_LO, k)) for i in range(args.lo_start, args.lo_start + args.lo)]
         for label, card in shapes:
-            job = submit_worker(EXPT, card, label=label, idle_secs=args.idle_secs, dry_run=dry)
+            job = submit_worker(expt, card, label=label, idle_secs=args.idle_secs, dry_run=dry)
             if job is not None:
                 print(f"worker-{label}", job.id, job.run_id, job.log, flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    cli(sys.modules[__name__])
