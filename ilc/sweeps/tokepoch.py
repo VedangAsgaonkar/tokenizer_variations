@@ -73,6 +73,7 @@ def cli(m):
     parser.add_argument("--interactive", type=int, default=0)
     parser.add_argument("--lo", type=int, default=0)
     parser.add_argument("--lo-start", type=int, default=0)
+    parser.add_argument("--il-start", type=int, default=0)
     parser.add_argument("--pack", type=int, default=1)
     parser.add_argument("--idle-secs", type=int, default=600)
     parser.add_argument("--probe-steps", type=int, default=940)
@@ -116,7 +117,7 @@ def cli(m):
         dry = args.action == "workers-dry"
         k = args.pack
         tag = f"p{k}" if k > 1 else ""
-        shapes = [(f"il{tag}{i}", packed(A100_IL, k)) for i in range(args.il)] + \
+        shapes = [(f"il{tag}{i}", packed(A100_IL, k)) for i in range(args.il_start, args.il_start + args.il)] + \
             [(f"int{tag}{i}", packed(A100_INTERACTIVE, k)) for i in range(args.interactive)] + \
             [(f"lo{tag}{i}", packed(A100_LO, k)) for i in range(args.lo_start, args.lo_start + args.lo)]
         for label, card in shapes:
