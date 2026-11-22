@@ -85,7 +85,7 @@ def cli(m):
     parser.add_argument("--pack", type=int, default=1)
     parser.add_argument("--idle-secs", type=int, default=600)
     parser.add_argument("--probe-steps", type=int, default=940)
-    parser.add_argument("--probe-qos", choices=["il", "il-lo"], default="il")
+    parser.add_argument("--probe-qos", choices=["il", "il-interactive", "il-lo"], default="il")
     parser.add_argument("--probe-ks", nargs="*", type=int, default=[1, 2, 3, 4])
     parser.add_argument("--probe-depth", type=int, default=None)
     parser.add_argument("--probe-compile", default="default")
@@ -119,7 +119,7 @@ def cli(m):
             if job is not None:
                 print(f"worker-m{hold}", job.id, job.run_id, job.log, flush=True)
     elif args.action in ("probe", "probe-dry"):
-        card = A100_IL if args.probe_qos == "il" else A100_LO
+        card = {"il": A100_IL, "il-interactive": A100_INTERACTIVE, "il-lo": A100_LO}[args.probe_qos]
         pa = probe_args(m, args.probe_steps, args.probe_ks, args.probe_depth, args.probe_compile)
         label = pa["out_root"].rsplit("/", 1)[-1]
         job = submit_target(expt, f"pack-probe-{label}", "ilc.pack_probe:run", pa, packed(card, 1),
