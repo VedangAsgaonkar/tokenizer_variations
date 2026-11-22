@@ -27,14 +27,18 @@ def packed(resources, k):
     return dataclasses.replace(resources, ntasks=k, cpus_per_task=max(1, 14 // k))
 
 
-def name(vocab, epochs, lr, wd, depth=DEPTH):
-    return f"sp{vocab}-d{depth}-b{BATCH}-x0.05-e{epochs}-lr{lr:g}-wd{wd:g}"
+def name(vocab, epochs, lr, wd, depth=DEPTH, batch=BATCH):
+    return f"sp{vocab}-d{depth}-b{batch}-x0.05-e{epochs}-lr{lr:g}-wd{wd:g}"
 
 
-def overrides(vocab, epochs, lr, wd, depth=DEPTH, **extra):
-    return dict(model_config=td.model_config(vocab, depth), batch_size=BATCH, num_train_sequences=ROWS,
-                num_epochs=float(epochs), learning_rate=lr, weight_decay=wd, pad_token_id=0, num_micro_batches=1,
-                torch_compile_mode="default", run_name=name(vocab, epochs, lr, wd, depth), **extra)
+def overrides(vocab, epochs, lr, wd, depth=DEPTH, batch=BATCH, **extra):
+    return dict(dict(model_config=td.model_config(vocab, depth), batch_size=batch, num_train_sequences=ROWS,
+                     num_epochs=float(epochs), learning_rate=lr, weight_decay=wd, pad_token_id=0, num_micro_batches=1,
+                     torch_compile_mode="default", run_name=name(vocab, epochs, lr, wd, depth, batch)), **extra)
+
+
+def steps(p):
+    return ROWS // (p[5] if len(p) > 5 else BATCH) * p[1]
 
 
 def points():
@@ -59,9 +63,13 @@ def status(m):
     print(counts)
 
 
-def probe_args(m, steps, ks):
-    return dict(out_root=f"{ROOT}/{m.EXPT}/probe", data_dir=data_dir(m.PROBE[0]), norms_every=NORMS_EVERY, steps=steps,
-                ks=list(ks), overrides=overrides(*m.PROBE))
+def probe_args(m, n_steps, ks, depth=None, compile_mode="default"):
+    p = list(m.PROBE)
+    if depth is not None:
+        p[4] = depth
+    tag = f"d{p[4]}-{compile_mode}"
+    return dict(out_root=f"{ROOT}/{m.EXPT}/probe/{tag}", data_dir=data_dir(p[0]), norms_every=NORMS_EVERY,
+                steps=n_steps, ks=list(ks), overrides=overrides(*p, torch_compile_mode=compile_mode))
 
 
 def cli(m):
@@ -78,13 +86,16 @@ def cli(m):
     parser.add_argument("--idle-secs", type=int, default=600)
     parser.add_argument("--probe-steps", type=int, default=940)
     parser.add_argument("--probe-qos", choices=["il", "il-lo"], default="il")
+    parser.add_argument("--probe-ks", nargs="*", type=int, default=[1, 2, 3, 4])
+    parser.add_argument("--probe-depth", type=int, default=None)
+    parser.add_argument("--probe-compile", default="default")
     parser.add_argument("--holds", nargs="*", default=[])
     parser.add_argument("--epochs", nargs="*", type=int, default=[1, 4])
     args = parser.parse_args()
     expt = m.EXPT
     if args.action == "list":
         for p in m.points():
-            print(name(*p), "steps", ROWS // BATCH * p[1])
+            print(name(*p), "steps", steps(p))
     elif args.action == "status":
         status(m)
     elif args.action == "enqueue":
@@ -109,8 +120,10 @@ def cli(m):
                 print(f"worker-m{hold}", job.id, job.run_id, job.log, flush=True)
     elif args.action in ("probe", "probe-dry"):
         card = A100_IL if args.probe_qos == "il" else A100_LO
-        job = submit_target(expt, "pack-probe", "ilc.pack_probe:run", probe_args(m, args.probe_steps, (1, 2, 3, 4)),
-                            packed(card, 1), dry_run=args.action == "probe-dry")
+        pa = probe_args(m, args.probe_steps, args.probe_ks, args.probe_depth, args.probe_compile)
+        label = pa["out_root"].rsplit("/", 1)[-1]
+        job = submit_target(expt, f"pack-probe-{label}", "ilc.pack_probe:run", pa, packed(card, 1),
+                            dry_run=args.action == "probe-dry")
         if job is not None:
             print("probe", job.id, job.run_id, job.log, flush=True)
     else:
