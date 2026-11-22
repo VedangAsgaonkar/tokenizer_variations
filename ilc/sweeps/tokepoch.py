@@ -3,7 +3,7 @@ import dataclasses
 import itertools
 
 from ilc import queue as q
-from ilc.submit import A100_IL, A100_LO, ROOT, data_dir, run_args, submit_target, submit_worker
+from ilc.submit import A100_IL, A100_LO, MARLOWE, MARLOWE_1GPU, ROOT, data_dir, run_args, submit_target, submit_worker
 from ilc.sweeps import tokdepth as td
 from ilc.sweeps import tokvocab as tv
 
@@ -64,7 +64,8 @@ def probe_args(steps, ks):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["list", "status", "enqueue", "workers", "workers-dry", "probe", "probe-dry"])
+    parser.add_argument("action", choices=["list", "status", "enqueue", "workers", "workers-dry", "probe", "probe-dry",
+                                           "marlowe-split", "marlowe-workers", "marlowe-workers-dry"])
     parser.add_argument("--priority", type=int, default=1000)
     parser.add_argument("--il", type=int, default=0)
     parser.add_argument("--interactive", type=int, default=0)
@@ -73,6 +74,8 @@ def main():
     parser.add_argument("--pack", type=int, default=1)
     parser.add_argument("--idle-secs", type=int, default=600)
     parser.add_argument("--probe-steps", type=int, default=940)
+    parser.add_argument("--holds", nargs="*", default=[])
+    parser.add_argument("--epochs", nargs="*", type=int, default=[1, 4])
     args = parser.parse_args()
     if args.action == "list":
         for p in points():
@@ -84,6 +87,21 @@ def main():
             added = q.enqueue(QUEUE, args.priority + k, name(*p), "ilc.native:execute",
                               run_args(EXPT, overrides(*p), NORMS_EVERY, data_dir(p[0])))
             print(name(*p), "enqueued" if added else "already queued", flush=True)
+    elif args.action == "marlowe-split":
+        queue = tv.expand(QUEUE)
+        (queue / "marlowe").mkdir(exist_ok=True)
+        moved = 0
+        for path in sorted((queue / "pending").glob("*.json")):
+            if any(f"-e{e}-" in path.name for e in args.epochs):
+                path.rename(queue / "marlowe" / path.name)
+                moved += 1
+        print("moved to marlowe", moved)
+    elif args.action in ("marlowe-workers", "marlowe-workers-dry"):
+        for hold in args.holds:
+            job = submit_worker(EXPT, MARLOWE_1GPU, label=f"m{hold}", inside=hold, idle_secs=120,
+                                dry_run=args.action == "marlowe-workers-dry", cluster=MARLOWE)
+            if job is not None:
+                print(f"worker-m{hold}", job.id, job.run_id, job.log, flush=True)
     elif args.action in ("probe", "probe-dry"):
         job = submit_target(EXPT, "pack-probe", "ilc.pack_probe:run", probe_args(args.probe_steps, (1, 2, 3, 4)),
                             packed(A100_IL, 1), dry_run=args.action == "probe-dry")
