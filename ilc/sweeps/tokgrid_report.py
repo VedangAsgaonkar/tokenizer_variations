@@ -67,15 +67,17 @@ def load():
 
 
 def fit_cell(cell, drop_worst=False):
+    full = len(cell["lrs"]) * len(cell["wds"])
     pts = [(math.log10(r["lr"]), math.log10(r["wd"]), r["bpb"]) for r in cell["runs"] if r["complete"]]
     dropped = None
     if drop_worst:
-        if len(pts) != 9:
+        if len(pts) != full:
             return None
         dropped = max(pts, key=lambda p: p[2])
         pts.remove(dropped)
-    f = fit_points(pts, minimum=6, expected=8 if drop_worst else 9)
-    flags = [] if f["n"] == (8 if drop_worst else 9) else [f"{f['n']} runs"]
+    expected = full - 1 if drop_worst else full
+    f = fit_points(pts, minimum=6, expected=expected)
+    flags = [] if f["n"] == expected else [f"{f['n']} runs"]
     if "log_lr" in f:
         if not math.log10(min(cell["lrs"])) <= f["log_lr"] <= math.log10(max(cell["lrs"])):
             flags.append("LR* outside grid")

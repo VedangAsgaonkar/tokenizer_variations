@@ -49,6 +49,25 @@ def best_cell(cell):
     return dict(cell, runs=runs)
 
 
+def local_window(cell, key="bpb"):
+    done = [r for r in cell["runs"] if r["complete"] and r.get(key) is not None]
+    if not done:
+        return cell, ""
+    best = min(done, key=lambda r: r[key])
+    i, j = te.LRS.index(best["lr"]), te.WDS.index(best["wd"])
+    i0 = min(max(i - 1, 0), len(te.LRS) - 3)
+    j0 = min(max(j - 1, 0), len(te.WDS) - 3)
+    lrs, wds = te.LRS[i0:i0 + 3], te.WDS[j0:j0 + 3]
+    edge = [f"best {name} on grid edge" for name, k, n in (("LR", i, len(te.LRS)), ("WD", j, len(te.WDS)))
+            if k in (0, n - 1)]
+    runs = [dict(r, bpb=r.get(key)) for r in cell["runs"] if r["lr"] in lrs and r["wd"] in wds]
+    return dict(cell, lrs=lrs, wds=wds, runs=runs), "; ".join(edge)
+
+
+def joined(*parts):
+    return "; ".join(p for p in parts if p)
+
+
 def reference_unique(fits_csv):
     out = {}
     if fits_csv and Path(fits_csv).exists():
@@ -177,13 +196,16 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     cells, rows = load()
     for c in cells:
-        f = fit_cell(c)
-        b = fit_cell(best_cell(c))
-        d = fit_cell(c, drop_worst=True) or {}
-        c.update(opt=f.get("opt"), lr_opt=f.get("lr"), wd_opt=f.get("wd"), flag=f.get("flag", ""), rms=f.get("rms"),
-                 best_grid=f.get("best"), best_grid_lr=f.get("best_lr"), best_grid_wd=f.get("best_wd"),
-                 best_opt=b.get("opt"), best_lr_opt=b.get("lr"), best_wd_opt=b.get("wd"), best_flag=b.get("flag", ""),
-                 drop_opt=d.get("opt"), n=f.get("n", 0))
+        n_done = sum(r["complete"] for r in c["runs"])
+        win, edge = local_window(c, "bpb")
+        f = fit_cell(win)
+        bwin, bedge = local_window(c, "best_bpb")
+        b = fit_cell(bwin)
+        partial = "" if n_done == len(c["runs"]) else f"{n_done}/{len(c['runs'])} runs"
+        c.update(opt=f.get("opt"), lr_opt=f.get("lr"), wd_opt=f.get("wd"), flag=joined(partial, edge, f.get("flag", "")),
+                 rms=f.get("rms"), best_grid=f.get("best"), best_grid_lr=f.get("best_lr"), best_grid_wd=f.get("best_wd"),
+                 best_opt=b.get("opt"), best_lr_opt=b.get("lr"), best_wd_opt=b.get("wd"),
+                 best_flag=joined(bedge, b.get("flag", "")), n=n_done, window_lrs=win["lrs"], window_wds=win["wds"])
     done = [r for r in rows if r["complete"]]
     plot_grids(cells, out, "bpb", "grids_final.png", "Final val bits per byte (bold = best in cell); colour clipped "
                "at the 90th percentile within a row")
@@ -209,7 +231,7 @@ def main():
         "epoch), repeated 1, 4 or 16 times in the same batch order each epoch (course trainer behaviour), 1% warmup "
         "then linear decay over the whole run, single seed. LR {3e-4, 1e-3, 3e-3, 1e-2} x WD {0.1, 0.3, 1, 3, 10} per "
         "(tokenizer, epochs) cell. Loss is val bits per byte on the usual 1,000 rows. Fits: quadratic in "
-        "(log10 LR, log10 WD) over the 20 runs; 'final' uses the loss at the end of the run (the tuning target), "
+        "(log10 LR, log10 WD) over the 3x3 block of grid points around the best run in the cell (the full 4x5 surface is not quadratic: far corners sit 0.1-0.5 bits per byte above the optimum); 'final' uses the loss at the end of the run (the tuning target), "
         "'best' the minimum over the 100 evaluations.",
         "",
         "## Optima per cell",
