@@ -25,7 +25,7 @@ from ilc.sweeps.tokgrid_report import fit_cell
 from ilc.sweeps.tokvocab_report import (INK, SEQ, VOCAB_COLOR, fmt, fmt_g, git, predict_power_law, read_jsonl,
                                         saturating_power_law, style, write_csv)
 
-WD_SHADE = {0.1: 0.25, 0.3: 0.45, 1.0: 0.65, 3.0: 0.85, 10.0: 1.0}
+WD_SHADE = {0.01: 0.15, 0.03: 0.2, 0.1: 0.25, 0.3: 0.45, 1.0: 0.65, 3.0: 0.85, 10.0: 1.0, 30.0: 1.0}
 POOR_RMS = 0.01
 SOURCES = ((te, (te.DEPTH,), te.LRS, te.WDS), (ted, ted.DEPTHS, ted.LRS, ted.WDS))
 BATCH = 16
@@ -442,7 +442,7 @@ def plot_curves(cells, out, depth):
             for r in sorted((r for r in c["runs"] if r["complete"] and r["lr"] == best["lr"]), key=lambda r: r["wd"]):
                 hist = [h for h in r["history"] if h.get("val_bpb") is not None]
                 ax.plot([h["step"] / h["total_steps"] * 16 for h in hist], [h["val_bpb"] for h in hist], color=color,
-                        alpha=WD_SHADE[r["wd"]], linewidth=1.8, label=f"wd {r['wd']:g}")
+                        alpha=WD_SHADE.get(r["wd"], 0.6), linewidth=1.8, label=f"wd {r['wd']:g}")
             ax.set_title(f"d{depth} sp{v}, 16 epochs at LR {best['lr']:g}: effect of weight decay", fontsize=9)
         ax.set_xlabel("epochs completed")
         ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
@@ -726,16 +726,16 @@ def main():
     lines += ["## All runs (final / best-during-training bits per byte)", ""]
     for d in DEPTHS:
         for v in te.VOCABS:
-            c0 = find(cells, d, v, te.EPOCHS[0])
-            lines += [f"### d{d} sp{v}", "", "| epochs | LR | " + " | ".join(f"WD {w:g}" for w in c0["wds"]) + " |",
-                      "|---|---|" + "---|" * len(c0["wds"])]
+            wds_all = sorted({w for ep in te.EPOCHS for w in find(cells, d, v, ep)["wds"]})
+            lines += [f"### d{d} sp{v}", "", "| epochs | LR | " + " | ".join(f"WD {w:g}" for w in wds_all) + " |",
+                      "|---|---|" + "---|" * len(wds_all)]
             for ep in te.EPOCHS:
                 c = find(cells, d, v, ep)
                 for lr in c["lrs"]:
                     vals = []
-                    for wd in c["wds"]:
-                        r = next(r for r in c["runs"] if (r["lr"], r["wd"]) == (lr, wd))
-                        vals.append(f"{r['bpb']:.4f} / {r['best_bpb']:.4f}" if r["complete"] else "—")
+                    for wd in wds_all:
+                        r = next((r for r in c["runs"] if (r["lr"], r["wd"]) == (lr, wd)), None)
+                        vals.append(f"{r['bpb']:.4f} / {r['best_bpb']:.4f}" if r and r["complete"] else "—")
                     lines.append(f"| {ep} | {lr:g} | " + " | ".join(vals) + " |")
             lines.append("")
     events = []
