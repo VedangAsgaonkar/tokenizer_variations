@@ -17,6 +17,7 @@ import matplotlib.ticker
 import numpy as np
 
 from ilc.sweeps import tokepoch as te
+from ilc.sweeps import tokepochb64 as tb64
 from ilc.sweeps import tokepochd as ted
 from ilc.sweeps import tokvocab as tv
 from ilc.sweeps.tokdepth_report import param_counts
@@ -27,7 +28,28 @@ from ilc.sweeps.tokvocab_report import (INK, SEQ, VOCAB_COLOR, fmt, fmt_g, git, 
 WD_SHADE = {0.1: 0.25, 0.3: 0.45, 1.0: 0.65, 3.0: 0.85, 10.0: 1.0}
 POOR_RMS = 0.01
 SOURCES = ((te, (te.DEPTH,), te.LRS, te.WDS), (ted, ted.DEPTHS, ted.LRS, ted.WDS))
+BATCH = 16
 DEPTHS = sorted(d for s in SOURCES for d in s[1])
+
+
+def source_points():
+    out = []
+    for mod, depths, lrs, wds in SOURCES:
+        if lrs is None:
+            out += [(mod, p) for p in mod.points()]
+        else:
+            out += [(mod, (v, ep, lr, wd, d)) for d in depths for v in te.VOCABS for ep in te.EPOCHS for lr in lrs
+                    for wd in wds]
+    return out
+
+
+def configure(batch):
+    global SOURCES, BATCH, DEPTHS, PRODUCT_EXPS
+    BATCH = batch
+    if batch == 64:
+        SOURCES = ((tb64, tb64.DEPTHS, None, None),)
+    DEPTHS = sorted(d for s in SOURCES for d in s[1])
+    PRODUCT_EXPS = sorted({product_exp(dict(lr=p[2], wd=p[3])) for _, p in source_points()})
 
 
 @functools.cache
@@ -36,30 +58,28 @@ def nonemb(vocab, depth):
 
 
 def load():
+    groups = {}
+    for mod, p in source_points():
+        groups.setdefault((p[4], p[0], p[1]), []).append((mod, p))
     cells, rows = [], []
-    for mod, depths, lrs, wds in SOURCES:
-        for d in depths:
-            for v in te.VOCABS:
-                for ep in te.EPOCHS:
-                    runs = []
-                    for lr in lrs:
-                        for wd in wds:
-                            run = te.runs_dir(mod.EXPT) / te.name(v, ep, lr, wd, d)
-                            row = dict(name=run.name, expt=mod.EXPT, depth=d, vocab=v, epochs=ep, lr=lr, wd=wd,
-                                       run_dir=str(run), complete=False)
-                            if (run / "result.pkl").exists():
-                                obj = pickle.loads((run / "result.pkl").read_bytes())
-                                hist = [h for h in obj["history"] if h.get("val_bpb") is not None]
-                                best = min(hist, key=lambda h: h["val_bpb"]) if hist else None
-                                row.update(complete=True, loss=obj["val_loss"], bpb=obj["val_bpb"],
-                                           provenance=obj["provenance"], history=obj["history"],
-                                           best_bpb=best["val_bpb"] if best else None,
-                                           best_step=best["step"] if best else None,
-                                           total_steps=obj["history"][-1]["total_steps"],
-                                           final_train=obj["history"][-1]["train_loss"], data=obj["data"])
-                            runs.append(row)
-                    rows += runs
-                    cells.append(dict(depth=d, vocab=v, epochs=ep, lrs=lrs, wds=wds, runs=runs))
+    for (d, v, ep), items in groups.items():
+        runs = []
+        for mod, p in items:
+            run = te.runs_dir(mod.EXPT) / te.name(*p)
+            row = dict(name=run.name, expt=mod.EXPT, depth=d, vocab=v, epochs=ep, lr=p[2], wd=p[3], run_dir=str(run),
+                       complete=False)
+            if (run / "result.pkl").exists():
+                obj = pickle.loads((run / "result.pkl").read_bytes())
+                hist = [h for h in obj["history"] if h.get("val_bpb") is not None]
+                best = min(hist, key=lambda h: h["val_bpb"]) if hist else None
+                row.update(complete=True, loss=obj["val_loss"], bpb=obj["val_bpb"], provenance=obj["provenance"],
+                           history=obj["history"], best_bpb=best["val_bpb"] if best else None,
+                           best_step=best["step"] if best else None, total_steps=obj["history"][-1]["total_steps"],
+                           final_train=obj["history"][-1]["train_loss"], data=obj["data"])
+            runs.append(row)
+        rows += runs
+        cells.append(dict(depth=d, vocab=v, epochs=ep, lrs=tuple(sorted({r["lr"] for r in runs})),
+                          wds=tuple(sorted({r["wd"] for r in runs})), runs=runs))
     cells.sort(key=lambda c: (c["depth"], c["vocab"], c["epochs"]))
     return cells, rows
 
@@ -92,7 +112,7 @@ def product_exp(r):
     return round(2 * math.log10(r["lr"] * r["wd"])) / 2
 
 
-PRODUCT_EXPS = sorted({product_exp(dict(lr=lr, wd=wd)) for _, _, lrs, wds in SOURCES for lr in lrs for wd in wds})
+PRODUCT_EXPS = sorted({product_exp(dict(lr=p[2], wd=p[3])) for _, p in source_points()})
 
 
 def exp_label(e):
@@ -497,9 +517,11 @@ def plot_summary(cells, out):
             ax.get_legend_handles_labels()[0] and ax.legend(frameon=False, fontsize=8, labelcolor=INK["secondary"])
             style(ax)
         axes[1][j].set_yscale("log")
-        axes[1][j].set_ylim(10 ** -3.75, 10 ** -1.75)
-        axes[1][j].set_yticks([10 ** e for e in PRODUCT_EXPS if -3.5 <= e <= -2])
-        axes[1][j].set_yticklabels([exp_label(e) for e in PRODUCT_EXPS if -3.5 <= e <= -2])
+        shown = [c["diag"]["best"] for c in cells if c["diag"]["best"] is not None]
+        lo_e, hi_e = (min(shown) - 0.5, max(shown) + 0.5) if shown else (-3.5, -2)
+        axes[1][j].set_ylim(10 ** (lo_e - 0.25), 10 ** (hi_e + 0.25))
+        axes[1][j].set_yticks([10 ** e for e in PRODUCT_EXPS if lo_e <= e <= hi_e])
+        axes[1][j].set_yticklabels([exp_label(e) for e in PRODUCT_EXPS if lo_e <= e <= hi_e])
         axes[1][j].minorticks_off()
     fig.tight_layout()
     fig.savefig(out / "summary.png", dpi=150)
@@ -511,7 +533,9 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--unique-fits", default="")
     parser.add_argument("--depth-fits", default="")
+    parser.add_argument("--batch", type=int, choices=[16, 64], default=16)
     args = parser.parse_args()
+    configure(args.batch)
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     cells, rows = load()
@@ -539,18 +563,21 @@ def main():
     gpus = sorted({r["provenance"]["gpu"] for r in done})
     logs = {mod.EXPT: tv.expand(tv.ROOT) / mod.EXPT / "slurm-logs" for mod, *_ in SOURCES}
     lines = [
-        "# Data-constrained d4-d8: 30,000 rows (0.05x), batch 16, 1 / 4 / 16 epochs",
+        f"# Data-constrained d4-d8: 30,000 rows (0.05x), batch {BATCH}, 1 / 4 / 16 epochs",
         "",
         f"Generated by `ilc/sweeps/tokepoch_report.py` at {time.strftime('%Y-%m-%d %H:%M %Z')} on "
         f"{socket.gethostname().split('.')[0]} from commit `{git('rev-parse', '--short', 'HEAD')}`. Do not hand-edit; "
         f"rerun `pixi run python -m ilc.sweeps.tokepoch_report --out {args.out} --unique-fits {args.unique_fits} "
-        f"--depth-fits {args.depth_fits}`.",
+        f"--depth-fits {args.depth_fits} --batch {BATCH}`.",
         "",
         f"- Runs complete: {len(done)}/{len(rows)} "
         + "(" + ", ".join(f"d{d} {sum(r['depth'] == d for r in done)}/{sum(r['depth'] == d for r in rows)}"
                           for d in DEPTHS) + ").",
     ]
     for mod, depths, lrs, wds in SOURCES:
+        if lrs is None:
+            lrs = sorted({p[2] for m, p in source_points() if m is mod})
+            wds = sorted({p[3] for m, p in source_points() if m is mod})
         lines.append(f"- {', '.join(f'd{d}' for d in depths)} (`{mod.EXPT}`): LR {{{', '.join(f'{x:g}' for x in lrs)}}} x "
                      f"WD {{{', '.join(f'{x:g}' for x in wds)}}}; result objects `{te.runs_dir(mod.EXPT)}/<run>/result.pkl`, "
                      f"slurm logs `{logs[mod.EXPT]}`.")
@@ -559,11 +586,17 @@ def main():
         "",
         "## Setup",
         "",
-        "Depth-scaled models as in the depth sweep (d8 = width 512; width 64 x depth), batch 16, the first 30,000 rows of "
-        "the seed-42 order (0.05x of the default 600,000; 1,875 steps per epoch), repeated 1, 4 or 16 times in the "
-        "same batch order each epoch (course trainer behaviour), 1% warmup then linear decay over the whole run, single "
-        "seed. d8 used LR {3e-4..1e-2} x WD {0.1..10}; d4-d7 use the 3 x 4 block LR {1e-3, 3e-3, 1e-2} x WD "
-        "{0.1, 0.3, 1, 3} (the d8 optimum never sat at LR 3e-4 or WD 10). Loss is val bits per byte on the usual 1,000 "
+        f"Depth-scaled models as in the depth sweep (d8 = width 512; width 64 x depth), batch {BATCH}, the first 30,000 "
+        f"rows of the seed-42 order (0.05x of the default 600,000; {30_000 // BATCH:,} steps per epoch), repeated 1, 4 or "
+        "16 times in the same batch order each epoch (course trainer behaviour), 1% warmup then linear decay over the "
+        "whole run, single seed. "
+        + ("d8 used LR {3e-4..1e-2} x WD {0.1..10}; d4-d7 use the 3 x 4 block LR {1e-3, 3e-3, 1e-2} x WD "
+           "{0.1, 0.3, 1, 3} (the d8 optimum never sat at LR 3e-4 or WD 10). " if BATCH == 16 else
+           "Base grid LR {1e-3, 3e-3, 1e-2} x WD {0.1, 0.3, 1, 3} for every cell, extended adaptively: whenever a "
+           "cell's best run sat on a grid edge, the next half-decade step beyond that edge was added (3 runs, 5 at a "
+           "corner), repeated until the best run was interior or the step range (LR 1e-4..3e-2, WD 0.01..30) ran out. "
+           "Grids are therefore uneven across cells. ")
+        + "Loss is val bits per byte on the usual 1,000 "
         "rows, at the end of the run (the tuning target). Fits: quadratic in (log10 LR, log10 WD) over the 3x3 block "
         "around the best run. Low loss lies along diagonals LR x WD = const, which a 3x3 quadratic often misses: fits "
         f"with rms > {POOR_RMS:g} are flagged, and there the best grid run is the number to use.",
@@ -725,7 +758,8 @@ def main():
         indent=1, default=float) + "\n")
     diff = training_code_diff(commits)
     lines += ["## Notes", "", "- Single seed per run. Epochs replay the same batch order (no reshuffle).",
-              "- Batch 16 here vs batch 64 in the earlier sweeps, so the unique-data references differ in batch size too.",
+              ("- Batch 16 here vs batch 64 in the earlier sweeps, so the unique-data references differ in batch size too."
+               if BATCH == 16 else "- Unique-data references are the earlier batch-64 sweeps (same batch size)."),
               "- Mixed hardware (table above): H100 runs on Marlowe 1-GPU preempt holds, A100 runs on ILC. "
               "Runs killed mid-training resumed from their checkpoint (see provenance.csv).",
               "- Commits " + ", ".join(h[:7] for h in commits) + ": "
