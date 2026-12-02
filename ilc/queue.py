@@ -13,6 +13,7 @@ import torch
 
 
 STATES = ('pending', 'running', 'done', 'failed')
+PARKED = ('marlowe',)
 
 
 def queue_dirs(queue):
@@ -28,7 +29,7 @@ def ticket_name(priority, name):
 
 def where(queue, name):
     queue = Path(queue).expanduser()
-    for state in STATES:
+    for state in STATES + PARKED:
         hits = sorted((queue / state).glob(f'[0-9][0-9][0-9][0-9]-{name}.json'))
         if hits:
             return state, hits[0]
