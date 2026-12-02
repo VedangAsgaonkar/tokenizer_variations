@@ -97,6 +97,14 @@ def points():
     return base_points() + extension_points()
 
 
+def all_points():
+    queue = Path(QUEUE).expanduser()
+    tried = [(v, ep, lr, wd, d, BATCH) for d, v, ep in itertools.product(DEPTHS, VOCABS, EPOCHS)
+             for lr, wd in cell_tickets(queue, v, ep, d)]
+    base = base_points()
+    return base + sorted(set(tried) - set(base))
+
+
 def runs_dir():
     return te.runs_dir(EXPT)
 

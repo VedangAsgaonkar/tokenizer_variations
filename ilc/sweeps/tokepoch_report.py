@@ -36,7 +36,7 @@ def source_points():
     out = []
     for mod, depths, lrs, wds in SOURCES:
         if lrs is None:
-            out += [(mod, p) for p in mod.points()]
+            out += [(mod, p) for p in (mod.all_points() if hasattr(mod, "all_points") else mod.points())]
         else:
             out += [(mod, (v, ep, lr, wd, d)) for d in depths for v in te.VOCABS for ep in te.EPOCHS for lr in lrs
                     for wd in wds]
