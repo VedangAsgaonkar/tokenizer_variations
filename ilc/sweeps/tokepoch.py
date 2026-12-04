@@ -93,6 +93,7 @@ def cli(m):
     parser.add_argument("--holds", nargs="*", default=[])
     parser.add_argument("--epochs", nargs="*", type=int, default=[1, 4])
     parser.add_argument("--kind", choices=["1gpu", "batch8"], default="1gpu")
+    parser.add_argument("--ilc-hold", default="")
     args = parser.parse_args()
     expt = m.EXPT
     if args.action == "list":
@@ -139,11 +140,15 @@ def cli(m):
         dry = args.action == "workers-dry"
         k = args.pack
         tag = f"p{k}" if k > 1 else ""
-        shapes = [(f"il{tag}{i}", packed(A100_IL, k)) for i in range(args.il_start, args.il_start + args.il)] + \
-            [(f"int{tag}{i}", packed(A100_INTERACTIVE, k)) for i in range(args.interactive)] + \
-            [(f"lo{tag}{i}", packed(A100_LO, k)) for i in range(args.lo_start, args.lo_start + args.lo)]
-        for label, card in shapes:
-            job = submit_worker(expt, card, label=label, idle_secs=args.idle_secs, dry_run=dry)
+        shapes = [(f"il{tag}{i}", packed(A100_IL, k), None) for i in range(args.il_start, args.il_start + args.il)] + \
+            [(f"int{tag}{i}", packed(A100_INTERACTIVE, k), None) for i in range(args.interactive)] + \
+            [(f"lo{tag}{i}", packed(A100_LO, k), None) for i in range(args.lo_start, args.lo_start + args.lo)]
+        if args.ilc_hold:
+            shapes.insert(0, (f"hold{args.ilc_hold}",
+                              dataclasses.replace(A100_IL, gpus="a100:8", ntasks=8 * k, cpus_per_task=max(1, 12 // k)),
+                              args.ilc_hold))
+        for label, card, inside in shapes:
+            job = submit_worker(expt, card, label=label, inside=inside, idle_secs=args.idle_secs, dry_run=dry)
             if job is not None:
                 print(f"worker-{label}", job.id, job.run_id, job.log, flush=True)
 
