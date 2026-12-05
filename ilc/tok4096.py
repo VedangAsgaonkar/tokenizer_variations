@@ -1,15 +1,18 @@
+import dataclasses
 import glob
 import json
 import os
 import tarfile
 import time
 import unicodedata
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
 import sentencepiece as spm
 
-from ilc.retokenize import byte_ids, exact_processor, piece_bytes
+from ilc.retokenize import (BOS, EOS, PAD, byte_ids, exact_processor, git_commit, piece_bytes, row_segments, sha256,
+                            split_valid, write_split)
 
 ROOT = Path("~/scratch/assignments/tokenizer_variations").expanduser()
 TOKDIR = ROOT / "tokenizers"
@@ -21,6 +24,11 @@ TM_DIR = TOKDIR / "tokenmonster"
 TM_VOCAB = "english-4096-balanced-v1"
 TM_KEEP = VOCAB - SPECIALS - 256
 TIKTOKEN_DIR = TOKDIR / "tiktoken"
+NEW = ("llama2c_4096", "cl100k_4096", "tokenmonster_4096")
+FILES = {"sp4096": SP4096_MODEL, "llama2c_4096": Path(f"{LLAMA2C_PREFIX}.model"),
+         "cl100k_4096": TIKTOKEN_DIR / "9b5ad71b2ce5302211f9c61530b329a4922fc6a4",
+         "tokenmonster_4096": TM_DIR / f"{TM_VOCAB}.vocab"}
+BUILD = {}
 
 
 class SentencePieceTok:
@@ -169,18 +177,119 @@ def build_llama2c(archive: str, work_dir: str, prefix: str = str(LLAMA2C_PREFIX)
                elapsed_s=round(time.time() - t0, 1)), flush=True)
 
 
-def sample_texts(n=1000, split="val"):
+def source_rows(split, n=None):
     src = ROOT / "data" / "sp4096" / split
     meta = json.loads((src / "metadata.json").read_text())
     tokens = np.memmap(src / "tokens.bin", dtype=meta["dtype"], mode="r")
     offsets = np.load(src / "offsets.npy")
+    n = len(offsets) - 1 if n is None else min(n, len(offsets) - 1)
+    rows = [np.asarray(tokens[offsets[r]:offsets[r + 1]]) for r in range(n)]
+    return rows, np.load(src / "row_bytes.npy")[:n].astype(np.int64), src
+
+
+def sample_texts(n=1000, split="val"):
+    rows, _, _ = source_rows(split, n)
     table = piece_bytes(exact_processor(SP4096_MODEL))
-    out = []
-    for r in range(min(n, len(offsets) - 1)):
-        ids = tokens[offsets[r]:offsets[r + 1]]
-        raw = b"".join(table[int(i)] for i in ids if int(i) > 3)
-        out.append(raw.decode("utf-8", errors="ignore"))
-    return out
+    return [b"".join(table[int(i)] for i in ids if int(i) > 3).decode("utf-8", errors="ignore") for ids in rows]
+
+
+def encode_segments(segs, tok):
+    out, edges = [BOS], 0
+    for k, seg in enumerate(segs):
+        if k:
+            out.append(EOS)
+        head, mid, tail = split_valid(seg)
+        edges += bool(head) + bool(tail)
+        out += [tok.byte_id(b) for b in head]
+        if mid:
+            out += tok.encode(mid.decode("utf-8"))
+        out += [tok.byte_id(b) for b in tail]
+    return out, edges
+
+
+def decode_segments(ids, tok):
+    segs, cur = [], []
+    for t in list(ids[1:]) + [EOS]:
+        if t == EOS:
+            segs.append(tok.decode(cur))
+            cur = []
+        else:
+            cur.append(t)
+    return segs
+
+
+def build_init(names):
+    BUILD["toks"] = {n: load(n) for n in names}
+    assert all(t.vocab_size == VOCAB for t in BUILD["toks"].values())
+    BUILD["table"] = piece_bytes(exact_processor(SP4096_MODEL))
+
+
+def build_chunk(span):
+    start, stop = span
+    toks = BUILD["toks"]
+    out = {n: ([], []) for n in toks}
+    edges = dict.fromkeys(toks, 0)
+    nbytes = np.empty(stop - start, dtype=np.int64)
+    for k, row in enumerate(BUILD["rows"][start:stop]):
+        ids = row.tolist()
+        assert ids[0] == BOS, (start + k, ids[0])
+        segs = row_segments(ids, BUILD["table"])
+        nbytes[k] = sum(map(len, segs))
+        for n, tok in toks.items():
+            new, e = encode_segments(segs, tok)
+            if max(new) >= VOCAB or decode_segments(new, tok) != segs:
+                raise RuntimeError(f"{n}: row {start + k} does not round-trip")
+            edges[n] += e
+            out[n][0].append(np.asarray(new, dtype=np.uint16))
+            out[n][1].append(len(new))
+    return start, {n: (np.concatenate(t), np.asarray(l, dtype=np.int64)) for n, (t, l) in out.items()}, nbytes, edges
+
+
+def build_split(split, n, names, out_root, workers, chunk, extra):
+    rows, row_bytes, src = source_rows(split, n)
+    BUILD["rows"] = rows
+    spans = [(s, min(s + chunk, len(rows))) for s in range(0, len(rows), chunk)]
+    parts = {name: [] for name in names}
+    lengths = {name: [] for name in names}
+    nbytes = np.empty(len(rows), dtype=np.int64)
+    edges = dict.fromkeys(names, 0)
+    t0 = time.time()
+    with get_context("fork").Pool(workers, initializer=build_init, initargs=(names,)) as pool:
+        for k, (start, packed, nb, e) in enumerate(pool.imap(build_chunk, spans)):
+            nbytes[start:start + len(nb)] = nb
+            for name, (toks, lens) in packed.items():
+                parts[name].append(toks)
+                lengths[name].append(lens)
+                edges[name] += e[name]
+            if k % 10 == 0 or k == len(spans) - 1:
+                print(dict(split=split, chunk=k + 1, of=len(spans), rows=start + len(nb),
+                           elapsed=round(time.time() - t0, 1)), flush=True)
+    assert np.array_equal(nbytes, row_bytes), "row bytes differ from the sp4096 source"
+    common = dict(pad_multiple=128, pad_id=PAD, bos_id=BOS, eos_id=EOS, git_commit=git_commit(),
+                  created_at=time.strftime("%Y-%m-%dT%H:%M:%S"), roundtrip_mismatches=0, retokenized=True,
+                  source_dataset=str(src), source_tokenizer=SP4096_MODEL.name,
+                  source_tokenizer_sha256=sha256(SP4096_MODEL), vocab_size=VOCAB, **extra)
+    for name in names:
+        meta = dict(common, tag=name, tokenizer=FILES[name].name, tokenizer_sha256=sha256(FILES[name]),
+                    partial_utf8_edges=edges[name])
+        meta = write_split(Path(out_root).expanduser() / name / split, parts[name], np.concatenate(lengths[name]),
+                           nbytes, meta)
+        print(dict(split=split, tokenizer=name, bytes_per_token=round(int(nbytes.sum()) / meta["num_tokens"], 4),
+                   **{k: meta[k] for k in ("num_sequences", "num_tokens", "seq_len", "lengths",
+                                           "partial_utf8_edges")}), flush=True)
+
+
+def build(names: list, out_root: str, train_rows: int = 30_000, val_rows: int = 0, workers: int = 32,
+          chunk: int = 500, run_id: str = "") -> None:
+    names = list(names)
+    t0 = time.time()
+    print(dict(run_id=run_id, node=os.uname().nodename, cpus=os.cpu_count(), workers=workers, names=names,
+               train_rows=train_rows), flush=True)
+    build_split("val", val_rows or None, names, out_root, workers, 50, dict(data_seed=None, source_rows="all"))
+    build_split("train", train_rows, names, out_root, workers, chunk,
+                dict(data_seed=42, source_rows=f"first {train_rows} rows of sp4096/train "
+                                               "(= global_shuffle_prefix seed=42)"))
+    print(dict(done=str(out_root), elapsed=round(time.time() - t0, 1)), flush=True)
 
 
 def check(names, n=1000, split="val"):
@@ -207,9 +316,15 @@ def submit_llama2c(dry_run=True):
     args = dict(archive=str(tiny / "raw" / "TinyStories_all_data.tar.gz"), work_dir=str(tiny),
                 prefix=str(LLAMA2C_PREFIX))
     args = {k: v.replace(str(Path.home()), "~", 1) for k, v in args.items()}
-    import dataclasses
     cpu = dataclasses.replace(CPU_RAMBO, nodelist=None)
     return submit_target("tok4096-setup", "llama2c", "ilc.tok4096:build_llama2c", args, cpu, dry_run=dry_run)
+
+
+def submit_build(dry_run=True, train_rows=30_000):
+    from ilc.submit import CPU_RAMBO, DATA, submit_target
+    args = dict(names=list(NEW), out_root=DATA, train_rows=train_rows)
+    cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, time="06:00:00", mem="64G")
+    return submit_target("tok4096-setup", f"build-{train_rows}", "ilc.tok4096:build", args, cpu, dry_run=dry_run)
 
 
 if __name__ == "__main__":
@@ -218,6 +333,10 @@ if __name__ == "__main__":
         job = submit_llama2c(dry_run=sys.argv[1] == "submit-llama2c-dry")
         if job is not None:
             print("llama2c", job.id, job.run_id, job.log, flush=True)
+    elif sys.argv[1:2] in (["submit-build"], ["submit-build-dry"]):
+        job = submit_build(dry_run=sys.argv[1] == "submit-build-dry")
+        if job is not None:
+            print("build", job.id, job.run_id, job.log, flush=True)
     else:
         names = sys.argv[1:] or ["sp4096", "cl100k_4096", "tokenmonster_4096"]
         for split, n in (("val", 1000), ("train", 3000)):

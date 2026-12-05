@@ -41,8 +41,8 @@ TARGET = "ilc.native:run"
 COMMON = dict(clone_root="~/roach_clones", secrets_dir="~/scratch/.secrets", job_env="ilc/job_env.sh")
 
 
-def data_dir(vocab):
-    return f"{DATA}/sp{vocab}"
+def data_dir(tok):
+    return f"{DATA}/{tok}" if isinstance(tok, str) else f"{DATA}/sp{tok}"
 
 
 def run_args(expt, overrides, norms_every=100, data_dir=data_dir(4096)):
