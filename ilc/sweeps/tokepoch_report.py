@@ -139,7 +139,7 @@ def best_run(cell):
 def training_code_diff(commits):
     if len(commits) < 2:
         return ""
-    paths = ["--", ".", ":(exclude)ilc/sweeps", ":(exclude)ilc/submit.py", ":(exclude)tests"]
+    paths = ["--", ".", ":(exclude)ilc/sweeps", ":(exclude)ilc/submit.py", ":(exclude)ilc/tok4096.py", ":(exclude)tests"]
     return "\n".join(filter(None, (git("diff", "--stat", commits[0], c, *paths) for c in commits[1:])))
 
 

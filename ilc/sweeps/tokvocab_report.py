@@ -22,7 +22,9 @@ from ilc.sweeps import tokvocab as tv
 REPO = Path(__file__).resolve().parents[2]
 INK = dict(surface="#fcfcfb", primary="#0b0b0b", secondary="#52514e", muted="#898781", grid="#e1e0d9",
            axis="#c3c2b7")
-VOCAB_COLOR = {1024: "#2a78d6", 4096: "#eb6834", 16384: "#1baf7a"}
+VOCAB_COLOR = {1024: "#7fb0ea", 4096: "#1c5cab", 16384: "#c62f2f"}
+VOCAB_MARKER = {1024: "o", 4096: "s", 16384: "^"}
+VOCAB_DASH = {1024: "-", 4096: "--", 16384: "-"}
 SEQ = LinearSegmentedColormap.from_list("seq", ["#cde2fb", "#86b6ef", "#3987e5", "#1c5cab", "#0d366b"])
 X_RANGE = (math.log10(min(tv.LRS)), math.log10(max(tv.LRS)))
 Y_RANGE = (math.log10(min(tv.WDS)), math.log10(max(tv.WDS)))
