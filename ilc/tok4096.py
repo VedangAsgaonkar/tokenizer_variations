@@ -207,7 +207,9 @@ def submit_llama2c(dry_run=True):
     args = dict(archive=str(tiny / "raw" / "TinyStories_all_data.tar.gz"), work_dir=str(tiny),
                 prefix=str(LLAMA2C_PREFIX))
     args = {k: v.replace(str(Path.home()), "~", 1) for k, v in args.items()}
-    return submit_target("tok4096-setup", "llama2c", "ilc.tok4096:build_llama2c", args, CPU_RAMBO, dry_run=dry_run)
+    import dataclasses
+    cpu = dataclasses.replace(CPU_RAMBO, nodelist=None)
+    return submit_target("tok4096-setup", "llama2c", "ilc.tok4096:build_llama2c", args, cpu, dry_run=dry_run)
 
 
 if __name__ == "__main__":
