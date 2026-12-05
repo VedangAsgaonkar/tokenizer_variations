@@ -60,25 +60,25 @@ def cell_losses(vocab, epochs, depth):
     return losses
 
 
-def extension(losses):
+def extension(losses, lr_steps=LR_STEPS, wd_steps=WD_STEPS):
     (lr, wd), _ = min(losses.items(), key=lambda kv: kv[1])
     lrs, wds = {k[0] for k in losses}, {k[1] for k in losses}
     new = set()
     lr_dirs = [s for s, hit in ((-1, lr == min(lrs)), (1, lr == max(lrs))) if hit]
     wd_dirs = [s for s, hit in ((-1, wd == min(wds)), (1, wd == max(wds))) if hit]
-    lr_band = [x for x in (step(LR_STEPS, lr, -1), lr, step(LR_STEPS, lr, 1)) if x]
-    wd_band = [x for x in (step(WD_STEPS, wd, -1), wd, step(WD_STEPS, wd, 1)) if x]
+    lr_band = [x for x in (step(lr_steps, lr, -1), lr, step(lr_steps, lr, 1)) if x]
+    wd_band = [x for x in (step(wd_steps, wd, -1), wd, step(wd_steps, wd, 1)) if x]
     for s in lr_dirs:
-        out_lr = step(LR_STEPS, lr, s)
+        out_lr = step(lr_steps, lr, s)
         if out_lr:
             new |= {(out_lr, w) for w in wd_band}
     for s in wd_dirs:
-        out_wd = step(WD_STEPS, wd, s)
+        out_wd = step(wd_steps, wd, s)
         if out_wd:
             new |= {(l, out_wd) for l in lr_band}
     for a in lr_dirs:
         for b in wd_dirs:
-            corner = (step(LR_STEPS, lr, a), step(WD_STEPS, wd, b))
+            corner = (step(lr_steps, lr, a), step(wd_steps, wd, b))
             if all(corner):
                 new.add(corner)
     return sorted(new - set(losses))

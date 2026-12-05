@@ -16,6 +16,7 @@ BATCH = 64
 LRS = (3e-3, 1e-2)
 WDS = (0.3, 1.0, 3.0)
 SEEDS = (1, 2, 3)
+LR_STEPS = tb64.LR_STEPS + (1e-1,)
 QUEUE = f"{ROOT}/{EXPT}/queue"
 EXTRA = dict(eval_batch_size=64)
 
@@ -71,7 +72,7 @@ def adaptive_points():
         losses = cell_losses(v, ep, d)
         if not losses:
             continue
-        new = tb64.extension(losses)
+        new = tb64.extension(losses, lr_steps=LR_STEPS)
         if new:
             out += [(v, ep, lr, wd, d, 0) for lr, wd in new]
         else:
