@@ -295,6 +295,7 @@ class RaggedTokenDataset:
         self.num_sequences = self.total_sequences if sequence_limit is None else int(sequence_limit)
         if self.num_sequences <= 0 or self.num_sequences > self.total_sequences:
             raise ValueError(f"sequence_limit={self.num_sequences} is invalid for {self.total_sequences} rows.")
+        self.row_offset = 0
         self.offsets = np.load(self.path / OFFSETS_FILE, mmap_mode="r")
         self.tokens = np.memmap(self.path / TOKEN_FILE, dtype=self.dtype, mode="r",
                                 shape=(int(self.offsets[-1]),))
@@ -303,9 +304,21 @@ class RaggedTokenDataset:
         return self.num_sequences
 
     def num_tokens(self, rows=None):
-        return int(self.offsets[self.num_sequences if rows is None else rows])
+        n = self.num_sequences if rows is None else rows
+        return int(self.offsets[self.row_offset + n] - self.offsets[self.row_offset])
+
+    def block(self, index, rows):
+        start = self.row_offset + index * rows
+        if index < 0 or rows <= 0 or start + rows > self.total_sequences:
+            raise ValueError(f"block {index} of {rows} rows is outside {self.total_sequences} rows.")
+        view = object.__new__(type(self))
+        view.__dict__ = self.__dict__.copy()
+        view.row_offset = start
+        view.num_sequences = rows
+        return view
 
     def padded(self, start, stop):
+        start, stop = start + self.row_offset, stop + self.row_offset
         offsets = np.asarray(self.offsets[start:stop + 1], dtype=np.int64)
         lengths = np.diff(offsets)
         width = min(self.seq_len, -(-int(lengths.max()) // self.pad_multiple) * self.pad_multiple)
@@ -325,6 +338,7 @@ class RaggedTokenDataset:
             idx += self.num_sequences
         if idx < 0 or idx >= self.num_sequences:
             raise IndexError(idx)
+        idx += self.row_offset
         return {"input_ids": np.asarray(self.tokens[int(self.offsets[idx]):int(self.offsets[idx + 1])])}
 
     def select(self, indices):

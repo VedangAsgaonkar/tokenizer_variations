@@ -71,6 +71,29 @@ class RaggedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prefix.shuffle(7)
 
+    def test_block_views_and_epoch_blocks_switch_segmentation_per_epoch(self):
+        from types import SimpleNamespace
+
+        from train import batch_at, epoch_block_batches
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = ragged_split(Path(tmp) / 'train', [5, 9, 3, 7, 4, 6], pad_multiple=8, data_seed=42)
+            ds = load_preprocessed_token_dataset(Path(tmp) / 'train')
+            b1 = ds.block(1, 3)
+            self.assertEqual(len(b1), 3)
+            np.testing.assert_array_equal(b1[0]['input_ids'], rows[3])
+            np.testing.assert_array_equal(b1[0:2]['input_ids'][1, :4], rows[4])
+            self.assertEqual(b1.num_tokens(), 7 + 4 + 6)
+            with self.assertRaises(ValueError):
+                ds.block(2, 3)
+            cfg = SimpleNamespace(num_epochs=2, segmentation_epochs=2, batch_order_seed=None)
+            batches = epoch_block_batches(ds, 3, cfg, 1)
+            self.assertEqual(len(batches), 3)
+            np.testing.assert_array_equal(batch_at(batches, 1)[0, :9], rows[1])
+            np.testing.assert_array_equal(batch_at(batches, 4)[0, :4], rows[4])
+            np.testing.assert_array_equal(batch_at(batches, 6)[0, :5], rows[0])
+            with self.assertRaises(ValueError):
+                epoch_block_batches(ds, 3, SimpleNamespace(num_epochs=3, segmentation_epochs=2, batch_order_seed=None), 1)
+
 
 class EvalBatchTests(unittest.TestCase):
     def test_eval_loss_is_token_weighted_so_batch_size_does_not_change_it(self):

@@ -68,6 +68,7 @@ class TrainConfig:
     init_checkpoint_path: str | Path | None = None
     learning_rate: float = 3e-3
     num_epochs: float = 1.0
+    segmentation_epochs: int = 0
     batch_size: int = 64
     num_micro_batches: int = 1
     num_evals: int = 100
@@ -413,6 +414,32 @@ class PermutedBatches:
         return self.batches[self.order[idx]]
 
 
+class EpochBlocks:
+    def __init__(self, blocks):
+        self.blocks = blocks
+
+    def __len__(self):
+        return len(self.blocks[0])
+
+    def at(self, global_idx):
+        return self.blocks[(global_idx // len(self)) % len(self.blocks)][global_idx % len(self)]
+
+
+def batch_at(batches, global_idx):
+    if isinstance(batches, EpochBlocks):
+        return batches.at(global_idx)
+    return batches[global_idx % len(batches)]
+
+
+def epoch_block_batches(full_dataset, rows, config, micro_batch_size):
+    if config.num_epochs > config.segmentation_epochs:
+        raise ValueError(f"num_epochs={config.num_epochs} exceeds segmentation_epochs={config.segmentation_epochs}.")
+    blocks = [create_batches(full_dataset.block(e, rows), micro_batch_size) for e in range(config.segmentation_epochs)]
+    if config.batch_order_seed is not None:
+        blocks = [PermutedBatches(b, config.batch_order_seed) for b in blocks]
+    return EpochBlocks(blocks)
+
+
 def fork_checkpoint_path(config):
     return Path(config.model_dir) / config.fork_from_run / f"step_{config.fork_from_step}.pt"
 
@@ -600,6 +627,7 @@ def train(config):
     )
 
     train_dataset, val_dataset = load_train_and_val_datasets(config)
+    full_train_dataset = train_dataset
     train_dataset = select_train_sequences(train_dataset, config)
     if config.data_seed is not None:
         train_dataset = train_dataset.shuffle(seed=config.data_seed)
@@ -664,6 +692,8 @@ def train(config):
     train_batches = create_batches(train_dataset, micro_batch_size)
     if config.batch_order_seed is not None:
         train_batches = PermutedBatches(train_batches, config.batch_order_seed)
+    if config.segmentation_epochs:
+        train_batches = epoch_block_batches(full_train_dataset, len(train_dataset), config, micro_batch_size)
 
     val_batches = {
         split: create_batches(val_dataset[split], config.eval_batch_size or micro_batch_size)
@@ -816,10 +846,7 @@ def train(config):
                 step_start_time = time.perf_counter()
                 current_loss_tensor = None
                 for micro_batch in range(config.num_micro_batches):
-                    batch_idx = (step * config.num_micro_batches + micro_batch) % len(
-                        train_batches
-                    )
-                    input_ids = train_batches[batch_idx].to(device)
+                    input_ids = batch_at(train_batches, step * config.num_micro_batches + micro_batch).to(device)
                     if torch_compile_enabled and hasattr(
                         torch.compiler,
                         "cudagraph_mark_step_begin",

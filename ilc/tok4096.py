@@ -130,7 +130,15 @@ class TokenMonsterByteTok:
         return bytes(out)
 
 
+def tok_file(name):
+    if name.startswith("bpe4096-L"):
+        return TOKDIR / f"bpe4096_dclm_L{name.split('-L', 1)[1]}.model"
+    return FILES[name]
+
+
 def load(name):
+    if name.startswith("bpe4096-L"):
+        return SentencePieceTok(name, tok_file(name))
     if name == "sp4096":
         return SentencePieceTok("sp4096", SP4096_MODEL)
     if name == "llama2c_4096":
@@ -270,7 +278,7 @@ def build_split(split, n, names, out_root, workers, chunk, extra):
                   source_dataset=str(src), source_tokenizer=SP4096_MODEL.name,
                   source_tokenizer_sha256=sha256(SP4096_MODEL), vocab_size=VOCAB, **extra)
     for name in names:
-        meta = dict(common, tag=name, tokenizer=FILES[name].name, tokenizer_sha256=sha256(FILES[name]),
+        meta = dict(common, tag=name, tokenizer=tok_file(name).name, tokenizer_sha256=sha256(tok_file(name)),
                     partial_utf8_edges=edges[name])
         meta = write_split(Path(out_root).expanduser() / name / split, parts[name], np.concatenate(lengths[name]),
                            nbytes, meta)
