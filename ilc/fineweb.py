@@ -101,7 +101,7 @@ def download(out_dir: str = OUT_DIR, num_docs: int = NUM_DOCS, url: str = URL, c
                elapsed=round(time.time() - t0, 1)), flush=True)
 
 
-CPU_EXCLUDE = "trinity,hyperion1,hyperion3,hyperturing1,hyperturing2,turing1,turing2,turing3,madmax1,madmax3,madmax4,madmax6,madmax7"
+CPU_EXCLUDE = "trinity,hyperion1,hyperion3,hyperturing1,hyperturing2,turing1,turing2,turing3,madmax3,madmax4,madmax6,madmax7"
 
 
 def submit(dry_run=True):
