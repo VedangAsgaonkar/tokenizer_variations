@@ -648,7 +648,7 @@ static inline double phi_bg(double n, double tau) {
 int train_it_merges(
     uint16_t *seq, int64_t len, int target_vocab,
     double w_m, double w_s, double w_s1, double w_ct, double w_br, double w_bg, double w_v,
-    double tau_bg, double d_eff, double h_ref,
+    double tau_bg, double d_eff, double h_ref, double p_exp,
     uint16_t *out_a, uint16_t *out_b, int64_t *out_count, double *out_score
 ) {
     if (target_vocab > MAX_V || target_vocab < SPECIALS + 256) return -1;
@@ -841,7 +841,11 @@ int train_it_merges(
                     if (gr < 0.0) gr = 0.0;
                     if (gl < 0.0) gl = 0.0;
                     double dS1 = -(gr + gl);
-                    delta += w_s1 * (dS1 / B);
+                    double s1_term = dS1 / B;
+                    if (p_exp != 0.0) {
+                        s1_term /= pow(kd / B, p_exp);
+                    }
+                    delta += w_s1 * s1_term;
                 }
                 if (w_ct != 0.0 || w_br != 0.0) {
                     double c_new = B / (Md - kd);

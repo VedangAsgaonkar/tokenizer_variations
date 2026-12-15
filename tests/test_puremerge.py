@@ -104,7 +104,7 @@ class PureMergeTests(unittest.TestCase):
         seq1[1000] = EOS
         seq2 = np.concatenate([seq1, seq1])
 
-        def run_it(seq, n_merges, w_m, w_s, w_s1, w_ct, w_br, w_bg, w_v):
+        def run_it(seq, n_merges, w_m, w_s, w_s1, w_ct, w_br, w_bg, w_v, p_exp=0.0):
             work = seq.copy()
             oa = np.empty(n_merges, dtype=np.uint16)
             ob = np.empty(n_merges, dtype=np.uint16)
@@ -117,7 +117,7 @@ class PureMergeTests(unittest.TestCase):
                 work.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
                 len(work), SPECIALS + 256 + n_merges,
                 w_m, w_s, w_s1, w_ct, w_br, w_bg, w_v,
-                tau_bg, d_eff, 1.2,
+                tau_bg, d_eff, 1.2, p_exp,
                 oa.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
                 ob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
                 oc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
@@ -133,10 +133,16 @@ class PureMergeTests(unittest.TestCase):
         _, m_it_s1, _ = run_it(seq1, 10, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0)
         self.assertEqual(m_s1, m_it_s1)
 
-        _, m1, s1 = run_it(seq1, 10, 0.0, 0.0558, 0.0940, 0.035, 0.010, 1e-7, 0.0)
-        _, m2, s2 = run_it(seq2, 10, 0.0, 0.0558, 0.0940, 0.035, 0.010, 1e-7, 0.0)
+        _, m1, s1 = run_it(seq1, 10, 0.0, 0.0558, 0.0940, 0.035, 0.010, 1e-7, 0.0, 0.0)
+        _, m2, s2 = run_it(seq2, 10, 0.0, 0.0558, 0.0940, 0.035, 0.010, 1e-7, 0.0, 0.0)
         self.assertEqual(m1, m2)
         for x, y in zip(s1, s2):
+            self.assertAlmostEqual(x, y, places=8)
+
+        _, mp1, sp1 = run_it(seq1, 10, 0.0, 0.0558, 0.0940, 0.0, 0.0, 0.0, 0.0, 0.4)
+        _, mp2, sp2 = run_it(seq2, 10, 0.0, 0.0558, 0.0940, 0.0, 0.0, 0.0, 0.0, 0.4)
+        self.assertEqual(mp1, mp2)
+        for x, y in zip(sp1, sp2):
             self.assertAlmostEqual(x, y, places=8)
 
 

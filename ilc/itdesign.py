@@ -70,6 +70,29 @@ CANDIDATES = (
     ),
 )
 
+CROSSOVER_CANDIDATES = (
+    dict(
+        name="pm1024-expr-p35",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, p_exp=0.35,
+        note="Role 1 T_expr: contextual expressivity weighted toward sharp medium-freq KL (p=0.35)",
+    ),
+    dict(
+        name="pm1024-expr-p55",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, p_exp=0.55,
+        note="Role 1 T_expr: stronger per-occurrence contextual KL (p=0.55)",
+    ),
+    dict(
+        name="pm1024-simp-lo",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.35, w_br=0.08, w_bg=2e-7, w_v=0.0, p_exp=0.0,
+        note="Role 2 T_simp: strong compression/branching simplicity bias (target c_T ~1.25-1.35)",
+    ),
+    dict(
+        name="pm1024-simp-bg",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.20, w_br=0.05, w_bg=5e-7, w_v=0.0, p_exp=0.0,
+        note="Role 2 T_simp: bigram-splitting + branching simplicity bias",
+    ),
+)
+
 _STATE = {}
 
 
@@ -105,7 +128,7 @@ def _train_worker(spec):
         work.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
         len(work), VOCAB,
         spec["w_m"], spec["w_s"], spec["w_s1"], spec["w_ct"], spec["w_br"], spec["w_bg"], spec["w_v"],
-        tau_bg, d_eff, H_REF,
+        tau_bg, d_eff, H_REF, spec.get("p_exp", 0.0),
         oa.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
         ob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
         oc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
@@ -161,8 +184,11 @@ def explore_candidates(
     sample_mb: int = SAMPLE_MB,
     profile_rows: int = 100_000,
     workers: int = 16,
+    suite: str = "base",
     run_id: str = "",
 ) -> dict:
+    specs = CANDIDATES if suite == "base" else CROSSOVER_CANDIDATES
+    score_name = "candidates_scorecard.json" if suite == "base" else f"{suite}_scorecard.json"
     t0 = time.time()
     out = Path(out_dir).expanduser()
     tdir = out / "tokenizers"
@@ -171,18 +197,18 @@ def explore_candidates(
 
     stride = max(1, int(14_000 // sample_mb))
     seq, kept, seen = sample_fineweb(Path(fineweb_gz).expanduser(), sample_mb * 1_000_000, stride=stride)
-    print(dict(run_id=run_id, node=os.uname().nodename, cpus=os.cpu_count(),
+    print(dict(run_id=run_id, node=os.uname().nodename, cpus=os.cpu_count(), suite=suite,
                sample_mb=round(len(seq) / 1e6, 2), docs_kept=kept, stride=stride), flush=True)
 
     _STATE["seq"] = seq
     _STATE["tok_dir"] = str(tdir)
-    need = [s for s in CANDIDATES if not (tdir / f"{s['name']}.json").exists()]
+    need = [s for s in specs if not (tdir / f"{s['name']}.json").exists()]
     if need:
         with get_context("fork").Pool(min(len(need), workers)) as pool:
             pool.map(_train_worker, need)
     _STATE.clear()
 
-    tok_paths = [str(tdir / f"{s['name']}.json") for s in CANDIDATES]
+    tok_paths = [str(tdir / f"{s['name']}.json") for s in specs]
     base_root = Path(data_root).expanduser() / BASE_NAME
 
     encoded = {}
@@ -212,7 +238,7 @@ def explore_candidates(
         print(dict(encoded_split=split, rows=n, elapsed_s=round(time.time() - t0, 1)), flush=True)
 
     rows = []
-    for s in CANDIDATES:
+    for s in specs:
         nm = s["name"]
         tok = ByteMergeTok.load(tdir / f"{nm}.json")
         tr_t, tr_o, tr_rb = encoded["train"][nm]
@@ -270,21 +296,22 @@ def explore_candidates(
               f"-> pred Lc={row['pred_L_comp']:.4f} Ld2={row['pred_L_data_2v']:.4f} Ld3={row['pred_L_data_3v']:.4f}",
               flush=True)
 
-    payload = dict(sample_mb=sample_mb, profile_rows=profile_rows, rows=rows, elapsed_s=round(time.time() - t0, 1))
-    (out / "candidates_scorecard.json").write_text(json.dumps(payload, indent=1) + "\n")
+    payload = dict(sample_mb=sample_mb, profile_rows=profile_rows, suite=suite, rows=rows, elapsed_s=round(time.time() - t0, 1))
+    (out / score_name).write_text(json.dumps(payload, indent=1) + "\n")
     return payload
 
 
-def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB):
+def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB, suite="base"):
     cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="01:00:00", mem="64G",
                               cpus_per_task=32)
-    return submit_target("itdesign", f"explore-it1024-{sample_mb}mb", "ilc.itdesign:explore_candidates",
-                         dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=32), cpu, dry_run=dry_run)
+    return submit_target("itdesign", f"explore-{suite}-{sample_mb}mb", "ilc.itdesign:explore_candidates",
+                         dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=32, suite=suite), cpu, dry_run=dry_run)
 
 
 if __name__ == "__main__":
     import sys
     dry = sys.argv[1:2] != ["submit"]
-    job = submit(dry_run=dry)
+    suite = sys.argv[2] if len(sys.argv) > 2 else "base"
+    job = submit(dry_run=dry, suite=suite)
     if job is not None:
-        print("explore-it1024", job.id, job.run_id, job.log, flush=True)
+        print(f"explore-{suite}", job.id, job.run_id, job.log, flush=True)
