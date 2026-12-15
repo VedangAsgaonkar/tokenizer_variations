@@ -983,7 +983,7 @@ def train(config):
                         )
                     )
                     print(print_str, flush=True)
-                    if checkpointer.enabled:
+                    if checkpointer.enabled or config.local_metrics:
                         model_save_path.mkdir(parents=True, exist_ok=True)
                         with open(model_save_path / "evals.jsonl", "a") as f:
                             f.write(json.dumps({

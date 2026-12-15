@@ -79,8 +79,10 @@ MODAL_SHARED_DATA_DIR = PurePosixPath("/root/shared_data")
 MODAL_SHARED_DATASETS_DIR = MODAL_SHARED_DATA_DIR / "datasets"
 
 IGNORED_SOURCE_PARTS = {
+    ".claude",
     ".git",
     ".mypy_cache",
+    ".pixi",
     ".pytest_cache",
     ".ruff_cache",
     ".venv",

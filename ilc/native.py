@@ -51,7 +51,12 @@ def build_config(overrides, out_root, data_dir, norms_every=100):
 
 
 def provenance(run_id, device='cuda'):
-    commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, capture_output=True, text=True).stdout.strip()
+    commit = os.environ.get('DL_ALCHEMY_GIT_COMMIT', '')
+    if not commit:
+        try:
+            commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, capture_output=True, text=True).stdout.strip()
+        except FileNotFoundError:
+            commit = ''
     cuda = torch.cuda.is_available() and str(device).startswith('cuda')
     return dict(
         run_id=run_id,
