@@ -107,7 +107,7 @@ def _nearest_index(ladder: tuple[float, ...], val: float) -> int:
     return min(range(len(ladder)), key=lambda i: abs(ladder[i] - val))
 
 
-def stage2_points(local_dir: str) -> tuple[list[tuple[str, str, float, float, int]], list[dict]]:
+def stage2_points(local_dir: str, speculate_seeds: bool = False) -> tuple[list[tuple[str, str, float, float, int]], list[dict]]:
     res = load_local_results(local_dir)
     pts = []
     summary = []
@@ -160,7 +160,7 @@ def stage2_points(local_dir: str) -> tuple[list[tuple[str, str, float, float, in
                         pts.append(k)
                         added.append(k)
                         seen.add(k)
-            if not added:
+            if not added or speculate_seeds:
                 for s in SEEDS[1:]:
                     k = (tok, regime, best_lr, best_wd, s)
                     if k not in seen:
@@ -188,6 +188,7 @@ def main():
     p.add_argument("--max-parallel", type=int, default=10)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-detach", action="store_true")
+    p.add_argument("--speculate-seeds", action="store_true")
     args = p.parse_args()
 
     if args.cmd == "list":
@@ -229,7 +230,7 @@ def main():
     elif args.cmd in ("plan-stage2", "launch-stage2"):
         if not args.local_dir:
             raise SystemExit("--local-dir required")
-        pts, summary = stage2_points(args.local_dir)
+        pts, summary = stage2_points(args.local_dir, speculate_seeds=args.speculate_seeds)
         groups = group_points(pts, by_tok_only=True)
         print(json.dumps(dict(summary=summary, pending=len(pts), groups=[len(g) for g in groups]), indent=2), flush=True)
         if args.cmd == "launch-stage2" and not args.dry_run and groups:
