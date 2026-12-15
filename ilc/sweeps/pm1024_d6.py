@@ -75,7 +75,12 @@ def stage1_points() -> list[tuple[str, str, float, float, int]]:
     return pts
 
 
-def group_points(pts: list[tuple[str, str, float, float, int]]) -> list[list[tuple[dict, str]]]:
+def group_points(pts: list[tuple[str, str, float, float, int]], by_tok_only: bool = False) -> list[list[tuple[dict, str]]]:
+    if by_tok_only:
+        groups_t: dict[str, list[tuple[dict, str]]] = {}
+        for tok, regime, lr, wd, seed in pts:
+            groups_t.setdefault(tok, []).append(make_item(tok, regime, lr, wd, seed))
+        return [groups_t[tok] for tok in TOKS if tok in groups_t]
     groups: dict[tuple[str, str], list[tuple[dict, str]]] = {}
     for tok, regime, lr, wd, seed in pts:
         groups.setdefault((tok, regime), []).append(make_item(tok, regime, lr, wd, seed))
@@ -222,7 +227,7 @@ def main():
         if not args.local_dir:
             raise SystemExit("--local-dir required")
         pts, summary = stage2_points(args.local_dir)
-        groups = group_points(pts)
+        groups = group_points(pts, by_tok_only=True)
         print(json.dumps(dict(summary=summary, pending=len(pts), groups=[len(g) for g in groups]), indent=2), flush=True)
         if args.cmd == "launch-stage2" and not args.dry_run and groups:
             out = launch_grouped(groups, EXPT, gpu=args.gpu, max_parallel=args.max_parallel, detach=not args.no_detach)
