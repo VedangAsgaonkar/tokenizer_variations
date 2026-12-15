@@ -154,6 +154,8 @@ def launch_batch(
                     "DL_ALCHEMY_MODAL_ENVIRONMENT": environment_name,
                     "MODAL_ENVIRONMENT": environment_name,
                     "DL_ALCHEMY_GIT_COMMIT": commit,
+                    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+                    "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor_cache",
                 },
             )
             if detach:
@@ -182,6 +184,8 @@ def _run_group(
     keep_weights: bool = False,
     run_id: str = "",
 ):
+    import gc
+    import torch
     from ilc.native import execute
 
     out_root = remote_expt_dir(expt)
@@ -223,6 +227,9 @@ def _run_group(
             ))
         finally:
             user_volume.commit()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     return results
 
 
@@ -261,6 +268,8 @@ def launch_grouped(
                     "DL_ALCHEMY_MODAL_ENVIRONMENT": environment_name,
                     "MODAL_ENVIRONMENT": environment_name,
                     "DL_ALCHEMY_GIT_COMMIT": commit,
+                    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+                    "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor_cache",
                 },
             )
             if detach:
