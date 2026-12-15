@@ -138,25 +138,28 @@ def stage2_points(local_dir: str) -> tuple[list[tuple[str, str, float, float, in
             elif best_wd == wds_seen[-1] and i_wd < len(WD_LADDER) - 1:
                 new_wd = WD_LADDER[i_wd + 1]
             if new_lr is not None:
-                for w in wd_slice:
+                ws = [w for w in wd_slice if (w <= best_wd if new_lr > best_lr else w >= best_wd)]
+                for w in ws:
                     k = (tok, regime, new_lr, w, 1)
                     if k not in seen:
                         pts.append(k)
                         added.append(k)
                         seen.add(k)
             if new_wd is not None:
-                for l in lr_slice:
+                ls = [l for l in lr_slice if (l <= best_lr if new_wd > best_wd else l >= best_lr)]
+                for l in ls:
                     k = (tok, regime, l, new_wd, 1)
                     if k not in seen:
                         pts.append(k)
                         added.append(k)
                         seen.add(k)
             if new_lr is not None and new_wd is not None:
-                k = (tok, regime, new_lr, new_wd, 1)
-                if k not in seen:
-                    pts.append(k)
-                    added.append(k)
-                    seen.add(k)
+                if (new_lr > best_lr and new_wd < best_wd) or (new_lr < best_lr and new_wd > best_wd):
+                    k = (tok, regime, new_lr, new_wd, 1)
+                    if k not in seen:
+                        pts.append(k)
+                        added.append(k)
+                        seen.add(k)
             if not added:
                 for s in SEEDS[1:]:
                     k = (tok, regime, best_lr, best_wd, s)
