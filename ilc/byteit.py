@@ -72,6 +72,13 @@ def load_lib():
         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_int64),
     ]
     lib.encode_segments.restype = ctypes.c_int64
+    lib.train_pure_merges.argtypes = [
+        ctypes.POINTER(ctypes.c_uint16), ctypes.c_int64, ctypes.c_int, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double,
+        ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.train_pure_merges.restype = ctypes.c_int
     _LIB = lib
     return lib
 

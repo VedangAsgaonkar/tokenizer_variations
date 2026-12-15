@@ -14,6 +14,42 @@ static inline double xlog2x(double x) {
     return x > 0.0 ? x * log2(x) : 0.0;
 }
 
+#define XL_N 65536
+static double XL_TBL[XL_N];
+static int XL_INIT = 0;
+
+static void init_xl(void) {
+    if (XL_INIT) return;
+    XL_TBL[0] = 0.0;
+    for (int i = 1; i < XL_N; i++) XL_TBL[i] = (double)i * log2((double)i);
+    XL_INIT = 1;
+}
+
+static inline double xlog2x_i(int64_t x) {
+    if (x <= 0) return 0.0;
+    if (x < XL_N) return XL_TBL[x];
+    return (double)x * log2((double)x);
+}
+
+static inline double g_veff(double n, double d_eff) {
+    return n > 0.0 ? n / (n + d_eff) : 0.0;
+}
+
+typedef struct {
+    uint64_t key;
+    uint32_t cnt;
+    uint32_t gen;
+} HTEntry;
+
+static inline uint32_t hash64_mask(uint64_t x, uint32_t mask) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return (uint32_t)x & mask;
+}
+
 static inline double pow25(double x) {
     return x > 0.0 ? x * x * sqrt(x) : 0.0;
 }
@@ -352,4 +388,255 @@ int64_t encode_segments(
     }
     free(buf);
     return total_out;
+}
+
+int train_pure_merges(
+    uint16_t *seq, int64_t len, int target_vocab, int mode, double param, double d_eff,
+    uint16_t *out_a, uint16_t *out_b, int64_t *out_count, double *out_score
+) {
+    if (target_vocab > MAX_V || target_vocab < SPECIALS + 256) return -1;
+    init_xl();
+    size_t mat_n = (size_t)MAX_V * (size_t)MAX_V;
+    int64_t *pairs = (int64_t *)calloc(mat_n, sizeof(int64_t));
+    int64_t *raw_bg = NULL;
+    int64_t *uni = (int64_t *)calloc(MAX_V, sizeof(int64_t));
+    int64_t *out_deg = NULL;
+    int64_t *in_deg = NULL;
+    double *gain_r = NULL;
+    double *gain_l = NULL;
+    int64_t *rb_out = NULL;
+    int64_t *rb_in = NULL;
+    HTEntry *ht = NULL;
+    uint32_t *used_slots = NULL;
+    uint32_t ht_size = 0;
+    uint32_t ht_mask = 0;
+    int need_tri = (mode >= 10);
+
+    if (need_tri) {
+        int ht_bits = 16;
+        while (ht_bits < 25 && ((int64_t)1 << ht_bits) < len * 2) ht_bits++;
+        if (ht_bits > 24 && len <= 22000000) ht_bits = 24;
+        ht_size = (uint32_t)1u << ht_bits;
+        ht_mask = ht_size - 1u;
+        raw_bg = (int64_t *)calloc(mat_n, sizeof(int64_t));
+        out_deg = (int64_t *)calloc(MAX_V, sizeof(int64_t));
+        in_deg = (int64_t *)calloc(MAX_V, sizeof(int64_t));
+        gain_r = (double *)calloc(mat_n, sizeof(double));
+        gain_l = (double *)calloc(mat_n, sizeof(double));
+        rb_out = (int64_t *)calloc(mat_n, sizeof(int64_t));
+        rb_in = (int64_t *)calloc(mat_n, sizeof(int64_t));
+        ht = (HTEntry *)calloc(ht_size, sizeof(HTEntry));
+        used_slots = (uint32_t *)malloc(ht_size * sizeof(uint32_t));
+    }
+    if (!pairs || !uni || (need_tri && (!raw_bg || !out_deg || !in_deg || !gain_r || !gain_l || !rb_out || !rb_in || !ht || !used_slots))) {
+        free(pairs); free(raw_bg); free(uni); free(out_deg); free(in_deg);
+        free(gain_r); free(gain_l); free(rb_out); free(rb_in); free(ht); free(used_slots);
+        return -2;
+    }
+
+    int n_merges = target_vocab - (SPECIALS + 256);
+    int64_t cur_len = len;
+    uint32_t gen = 1;
+    int made = 0;
+
+    for (int step = 0; step < n_merges; step++) {
+        int v_cur = SPECIALS + 256 + step;
+        memset(uni, 0, (size_t)v_cur * sizeof(int64_t));
+        if (need_tri) {
+            memset(out_deg, 0, (size_t)v_cur * sizeof(int64_t));
+            memset(in_deg, 0, (size_t)v_cur * sizeof(int64_t));
+        }
+        for (int i = SPECIALS; i < v_cur; i++) {
+            memset(pairs + (size_t)i * MAX_V + SPECIALS, 0, (size_t)(v_cur - SPECIALS) * sizeof(int64_t));
+            if (need_tri) {
+                memset(raw_bg + (size_t)i * MAX_V + SPECIALS, 0, (size_t)(v_cur - SPECIALS) * sizeof(int64_t));
+                memset(gain_r + (size_t)i * MAX_V + SPECIALS, 0, (size_t)(v_cur - SPECIALS) * sizeof(double));
+                memset(gain_l + (size_t)i * MAX_V + SPECIALS, 0, (size_t)(v_cur - SPECIALS) * sizeof(double));
+                memset(rb_out + (size_t)i * MAX_V + SPECIALS, 0, (size_t)(v_cur - SPECIALS) * sizeof(int64_t));
+                memset(rb_in + (size_t)i * MAX_V + SPECIALS, 0, (size_t)(v_cur - SPECIALS) * sizeof(int64_t));
+            }
+        }
+
+        int64_t M = 0;
+        int prev_same_used = 0;
+        uint32_t n_used = 0;
+        if (need_tri) {
+            gen++;
+            if (gen == 0) {
+                memset(ht, 0, ht_size * sizeof(HTEntry));
+                gen = 1;
+            }
+        }
+
+        for (int64_t i = 0; i < cur_len; i++) {
+            int cur = seq[i];
+            if (cur < SPECIALS) {
+                prev_same_used = 0;
+                continue;
+            }
+            uni[cur] += 1;
+            M += 1;
+            if (i > 0) {
+                int prv = seq[i - 1];
+                if (prv >= SPECIALS) {
+                    if (need_tri) {
+                        raw_bg[(size_t)prv * MAX_V + (size_t)cur] += 1;
+                        out_deg[prv] += 1;
+                        in_deg[cur] += 1;
+                        if (i >= 2) {
+                            int p2 = seq[i - 2];
+                            if (p2 >= SPECIALS) {
+                                uint64_t key = ((uint64_t)p2 << 20) | ((uint64_t)prv << 10) | (uint64_t)cur;
+                                uint32_t s = hash64_mask(key, ht_mask);
+                                while (ht[s].gen == gen && ht[s].key != key) s = (s + 1u) & ht_mask;
+                                if (ht[s].gen != gen) {
+                                    if (n_used >= ht_size - 1u) {
+                                        free(pairs); free(raw_bg); free(uni); free(out_deg); free(in_deg);
+                                        free(gain_r); free(gain_l); free(rb_out); free(rb_in); free(ht); free(used_slots);
+                                        return -3;
+                                    }
+                                    ht[s].gen = gen;
+                                    ht[s].key = key;
+                                    ht[s].cnt = 1;
+                                    used_slots[n_used++] = s;
+                                } else {
+                                    ht[s].cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    if (prv == cur && prev_same_used) {
+                        prev_same_used = 0;
+                    } else {
+                        pairs[(size_t)prv * MAX_V + (size_t)cur] += 1;
+                        prev_same_used = (prv == cur);
+                    }
+                } else {
+                    prev_same_used = 0;
+                }
+            }
+        }
+        if (M <= 1) break;
+
+        if (need_tri) {
+            for (uint32_t u = 0; u < n_used; u++) {
+                HTEntry e = ht[used_slots[u]];
+                int x = (int)((e.key >> 20) & 1023u);
+                int y = (int)((e.key >> 10) & 1023u);
+                int z = (int)(e.key & 1023u);
+                int64_t t = (int64_t)e.cnt;
+
+                int64_t nyz = raw_bg[(size_t)y * MAX_V + (size_t)z];
+                if (nyz >= t) {
+                    gain_r[(size_t)x * MAX_V + (size_t)y] += xlog2x_i(t) + xlog2x_i(nyz - t) - xlog2x_i(nyz);
+                    rb_out[(size_t)x * MAX_V + (size_t)y] += t;
+                }
+                int64_t nxy = raw_bg[(size_t)x * MAX_V + (size_t)y];
+                if (nxy >= t) {
+                    gain_l[(size_t)y * MAX_V + (size_t)z] += xlog2x_i(t) + xlog2x_i(nxy - t) - xlog2x_i(nxy);
+                    rb_in[(size_t)y * MAX_V + (size_t)z] += t;
+                }
+            }
+        }
+
+        double Md = (double)M;
+        int best_a = -1, best_b = -1;
+        int64_t best_k = 0;
+        double best_sc = -1e300;
+
+        for (int a = SPECIALS; a < v_cur; a++) {
+            int64_t na = uni[a];
+            if (na == 0) continue;
+            int64_t *row = pairs + (size_t)a * MAX_V;
+            for (int b = SPECIALS; b < v_cur; b++) {
+                int64_t k = row[b];
+                if (k < 2) continue;
+                int64_t nb = uni[b];
+                double kd = (double)k;
+                double sc = 0.0;
+
+                if (mode == 0) {
+                    sc = kd;
+                } else if (mode == 1 || mode == 2) {
+                    double dS = (xlog2x(Md - kd) - xlog2x(Md)) - xlog2x(kd);
+                    if (a == b) {
+                        dS -= (xlog2x((double)(na - 2 * k)) - xlog2x((double)na));
+                    } else {
+                        dS -= (xlog2x((double)(na - k)) - xlog2x((double)na));
+                        dS -= (xlog2x((double)(nb - k)) - xlog2x((double)nb));
+                    }
+                    sc = (mode == 1) ? -dS : (kd + param * dS);
+                } else if (mode == 3 || mode == 4 || mode == 5) {
+                    double dV = g_veff(kd, d_eff);
+                    if (a == b) {
+                        dV += g_veff((double)(na - 2 * k), d_eff) - g_veff((double)na, d_eff);
+                    } else {
+                        dV += g_veff((double)(na - k), d_eff) - g_veff((double)na, d_eff);
+                        dV += g_veff((double)(nb - k), d_eff) - g_veff((double)nb, d_eff);
+                    }
+                    if (mode == 3) {
+                        sc = dV;
+                    } else if (mode == 4) {
+                        sc = -dV;
+                    } else {
+                        sc = kd - param * dV;
+                    }
+                } else if (mode >= 10) {
+                    double rbo = (double)rb_out[(size_t)a * MAX_V + (size_t)b];
+                    double rbi = (double)rb_in[(size_t)a * MAX_V + (size_t)b];
+                    double ob = (double)out_deg[b];
+                    double ia = (double)in_deg[a];
+                    double gr = 0.0;
+                    double gl = 0.0;
+                    if (ob >= rbo && rbo > 0.0) {
+                        gr = gain_r[(size_t)a * MAX_V + (size_t)b] - (xlog2x(rbo) + xlog2x(ob - rbo) - xlog2x(ob));
+                    }
+                    if (ia >= rbi && rbi > 0.0) {
+                        gl = gain_l[(size_t)a * MAX_V + (size_t)b] - (xlog2x(rbi) + xlog2x(ia - rbi) - xlog2x(ia));
+                    }
+                    if (gr < 0.0) gr = 0.0;
+                    if (gl < 0.0) gl = 0.0;
+                    double dS1 = -(gr + gl);
+                    if (mode == 10) {
+                        sc = -dS1;
+                    } else if (mode == 11) {
+                        sc = gr;
+                    } else if (mode == 12) {
+                        sc = -dS1 - param * kd;
+                    } else if (mode == 13) {
+                        sc = kd + param * dS1;
+                    }
+                }
+
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_a = a;
+                    best_b = b;
+                    best_k = k;
+                }
+            }
+        }
+
+        if (best_a < 0) break;
+        out_a[made] = (uint16_t)best_a;
+        out_b[made] = (uint16_t)best_b;
+        out_count[made] = best_k;
+        out_score[made] = best_sc;
+        made++;
+
+        int64_t w = 0;
+        for (int64_t i = 0; i < cur_len; ) {
+            if (seq[i] == best_a && i + 1 < cur_len && seq[i + 1] == best_b) {
+                seq[w++] = (uint16_t)v_cur;
+                i += 2;
+            } else {
+                seq[w++] = seq[i++];
+            }
+        }
+        cur_len = w;
+    }
+
+    free(pairs); free(raw_bg); free(uni); free(out_deg); free(in_deg);
+    free(gain_r); free(gain_l); free(rb_out); free(rb_in); free(ht); free(used_slots);
+    return made;
 }
