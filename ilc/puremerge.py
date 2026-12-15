@@ -132,7 +132,7 @@ def profile_pure(name, tok_path, data_root, vocab=VOCAB):
     va_toks = np.asarray(np.memmap(va_dir / "tokens.bin", dtype=np.uint16, mode="r"))
     va_offs = np.load(va_dir / "offsets.npy")
     va_bytes = int(np.load(va_dir / "row_bytes.npy").astype(np.int64).sum())
-    tr_meta = json.loads((tr_dir / "meta.json").read_text())
+    tr_meta = json.loads((tr_dir / "metadata.json").read_text())
 
     by_n = {}
     for nrows in (10_000, 16_000, 100_000):
@@ -168,8 +168,9 @@ def profile_pure(name, tok_path, data_root, vocab=VOCAB):
         vocab=vocab,
         train_rows_encoded=int(len(tr_offs) - 1),
         mean_tokens_per_row=float(all_lens.mean()),
+        p99_tokens_per_row=float(np.percentile(all_lens, 99)),
         max_tokens_per_row=int(all_lens.max()),
-        padded_context=int(tr_meta.get("padded_max_len", ((int(all_lens.max()) + 127) // 128) * 128)),
+        padded_context=int(tr_meta.get("seq_len", ((int(all_lens.max()) + 127) // 128) * 128)),
         c_T=by_n[100_000]["c_T"],
         H0=by_n[100_000]["H0"],
         H25=by_n[100_000]["H25"],
@@ -272,17 +273,38 @@ def build_and_profile(
             out_dir = Path(out_root).expanduser() / f"{name}_ctx{SEQ_LEN}" / split
             write_split(out_dir, parts[name], np.concatenate(lens[name]), rbytes, meta)
 
+    profile_all(tok_dir=str(tdir), out_root=out_root, report_dir=str(rdir),
+                sample_mb=sample_mb, train_rows=train_rows, names=[s["name"] for s in specs])
+    print(dict(elapsed_total=round(time.time() - t0, 1)), flush=True)
+
+
+def profile_all(
+    tok_dir: str = TOK_DIR,
+    out_root: str = DATA,
+    report_dir: str = PROFILE_DIR,
+    sample_mb: int = SAMPLE_MB,
+    train_rows: int = 500_000,
+    names: list = (),
+) -> dict:
+    t0 = time.time()
+    tdir = Path(tok_dir).expanduser()
+    rdir = Path(report_dir).expanduser()
+    rdir.mkdir(parents=True, exist_ok=True)
+    specs = [s for s in SPECS if not names or s["name"] in names]
     rows = []
-    for p in tok_paths:
-        name = Path(p).stem
+    for s in specs:
+        name = s["name"]
+        p = tdir / f"{name}.json"
         droot = Path(out_root).expanduser() / f"{name}_ctx{SEQ_LEN}"
         r = profile_pure(name, p, droot, vocab=VOCAB)
         rows.append(r)
         print(dict(
-            profiled=name, c_T=round(r["c_T"], 4), H0_bpb=round(r["H0_bpb"], 4),
-            H1_100k=round(r["H1_bpb_100k"], 4), Gap1_16k=round(r["Gap1_16k_100k"], 4),
+            profiled=name, c_T=round(r["c_T"], 4), H0=round(r["H0"], 3), H25=round(r["H25"], 3),
+            H0_bpb=round(r["H0_bpb"], 4), H1_100k=round(r["H1_bpb_100k"], 4),
+            Gap1_10k=round(r["Gap1_10k_100k"], 4), Gap1_16k=round(r["Gap1_16k_100k"], 4),
             Veff_10k=round(r["V_eff_10k_d512"], 1), Veff_16k=round(r["V_eff_16k_d384"], 1),
-            Branch=round(r["branch_1p2"], 3), padded_ctx=r["padded_context"],
+            Branch=round(r["branch_1p2"], 3), types_16k=r["types_used_16k"],
+            mean_tok=round(r["mean_tokens_per_row"], 1), p99_tok=round(r["p99_tokens_per_row"], 1),
         ), flush=True)
 
     cond = {}
@@ -298,6 +320,7 @@ def build_and_profile(
     payload = dict(sample_mb=sample_mb, train_rows=train_rows, rows=rows, conditioning=cond)
     (rdir / "scorecard.json").write_text(json.dumps(payload, indent=1) + "\n")
     print(dict(done=str(rdir / "scorecard.json"), conditioning=cond, elapsed=round(time.time() - t0, 1)), flush=True)
+    return payload
 
 
 def submit(dry_run=True, train_rows=500_000, sample_mb=SAMPLE_MB, dependency=None):
@@ -309,6 +332,9 @@ def submit(dry_run=True, train_rows=500_000, sample_mb=SAMPLE_MB, dependency=Non
 
 if __name__ == "__main__":
     import sys
+    if sys.argv[1:2] == ["profile"]:
+        profile_all()
+        raise SystemExit(0)
     dry = sys.argv[1:2] != ["submit"]
     train_rows = int(sys.argv[2]) if len(sys.argv) > 2 else 500_000
     sample_mb = int(sys.argv[3]) if len(sys.argv) > 3 else SAMPLE_MB
