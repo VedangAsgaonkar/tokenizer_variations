@@ -146,7 +146,10 @@ def stage2_points(local_dir: str, speculate_seeds: bool = False) -> tuple[list[t
             i_lr = _idx(LR_LADDER, best_lr)
             i_wd = _idx(WD_LADDER, best_wd)
             added = []
-            for d_lr, d_wd in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nbrs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+            if regime == "data":
+                nbrs.append((1, -1))
+            for d_lr, d_wd in nbrs:
                 j_lr, j_wd = i_lr + d_lr, i_wd + d_wd
                 if not (0 <= j_lr < len(LR_LADDER) and 0 <= j_wd < len(WD_LADDER)):
                     continue
@@ -223,7 +226,7 @@ def main():
         if not args.local_dir:
             raise SystemExit("--local-dir required")
         pts, summary = stage2_points(args.local_dir, speculate_seeds=args.speculate_seeds)
-        groups = group_points(pts, by_tok_only=True)
+        groups = group_points(pts, by_tok_only=False)
         print(json.dumps(dict(summary=summary, pending=len(pts), groups=[len(g) for g in groups]), indent=2), flush=True)
         if args.cmd == "launch-stage2" and not args.dry_run and groups:
             out = launch_grouped(groups, EXPT, gpu=args.gpu, max_parallel=args.max_parallel, detach=not args.no_detach)
