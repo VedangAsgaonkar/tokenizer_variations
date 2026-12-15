@@ -335,8 +335,9 @@ def encode_and_profile_selected(
                     parts[nm].append(t_arr)
                     lens_parts[nm].append(l_arr)
         rbytes = np.concatenate(rb_parts)
+        extra = dict(data_seed=None, source_rows="all") if split == "val" else dict(
+            data_seed=42, source_rows=f"first {n} rows of {BASE_NAME}/train")
         for nm, tp in zip(names, tok_paths):
-            t_all = np.concatenate(parts[nm])
             l_all = np.concatenate(lens_parts[nm])
             out_dir = Path(out_root).expanduser() / f"{nm}_ctx{SEQ_LEN}" / split
             meta = dict(
@@ -344,9 +345,9 @@ def encode_and_profile_selected(
                 git_commit=git_commit(), created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
                 roundtrip_mismatches=0, retokenized=True, source_dataset=str(src),
                 vocab_size=VOCAB, tag=nm, tokenizer=Path(tp).name, tokenizer_sha256=sha256(Path(tp)),
-                data_seed=42, source_rows=f"first {n} rows of {BASE_NAME}/{split}",
+                **extra,
             )
-            write_split(out_dir, t_all, l_all, rbytes, SEQ_LEN, meta)
+            write_split(out_dir, parts[nm], l_all, rbytes, meta)
         print(dict(written_split=split, rows=n, elapsed_s=round(time.time() - t0, 1)), flush=True)
 
     rows = []
