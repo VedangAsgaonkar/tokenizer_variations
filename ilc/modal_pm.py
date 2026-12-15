@@ -58,6 +58,7 @@ def completed_runs(expt: str) -> set[str]:
     volumes=USER_VOLUME_MOUNTS,
     gpu=DEFAULT_GPU,
     max_containers=1,
+    scaledown_window=2,
     retries=modal.Retries(initial_delay=0.0, max_retries=10),
     timeout=6 * 60 * 60,
 )
@@ -68,11 +69,14 @@ def _run_native(
     keep_weights: bool = False,
     run_id: str = "",
 ):
+    import torch
     from ilc.native import execute
 
     user_volume.reload()
     out_root = remote_expt_dir(expt)
     data_dir = remote_dataset_dir(ds_name)
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     try:
         status = execute(
@@ -94,12 +98,14 @@ def _run_native(
             val_bpb = obj.get("val_bpb")
             gpu_name = (obj.get("provenance") or {}).get("gpu")
             history = obj.get("history") or []
+        peak_gb = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0
         return dict(
             run_name=run_name,
             ds_name=ds_name,
             expt=expt,
             status=status,
             gpu_name=gpu_name,
+            peak_vram_gb=peak_gb,
             val_loss=val_loss,
             val_bpb=val_bpb,
             eval_points=[(h.get("step"), h.get("elapsed")) for h in history],
@@ -166,6 +172,7 @@ def launch_batch(
     volumes=USER_VOLUME_MOUNTS,
     gpu=DEFAULT_GPU,
     max_containers=1,
+    scaledown_window=2,
     retries=modal.Retries(initial_delay=0.0, max_retries=10),
     timeout=12 * 60 * 60,
 )
@@ -357,50 +364,54 @@ def bench(gpus=("A100-40GB", "A100-80GB", "H100"), depth=6, steps=1200,
 
 
 def bench_d8(gpus=("A100-40GB", "H100"), steps=600, batch_size=192, micro=2,
-             datasets=("pm1024-bpe_ctx1024", "pm1024-h1lo_ctx1024")):
-    expt = "bench-d8"
+             expt="bench-d8", datasets=("pm1024-bpe_ctx1024", "pm1024-h1lo_ctx1024"),
+             extra_specs=()):
     commit = _git_head()
     app_name = timestamped_modal_app_name(f"pm1024-{expt}")
     results = []
+    specs = [(gpu, ds_name, micro) for gpu in gpus for ds_name in datasets] + list(extra_specs)
     with modal.enable_output():
         with app.run(name=app_name, detach=False, environment_name=MODAL_ENVIRONMENT):
-            calls = []
-            for gpu in gpus:
-                fn = _run_native.with_options(
+            fn_by_gpu = {}
+            for gpu in {g for g, _, _ in specs}:
+                fn_by_gpu[gpu] = _run_native.with_options(
                     gpu=gpu,
-                    max_containers=len(datasets),
+                    max_containers=sum(1 for g, _, _ in specs if g == gpu),
                     env={
                         "DL_ALCHEMY_MODAL_ENVIRONMENT": MODAL_ENVIRONMENT,
                         "MODAL_ENVIRONMENT": MODAL_ENVIRONMENT,
                         "DL_ALCHEMY_GIT_COMMIT": commit,
                     },
                 )
-                for ds_name in datasets:
-                    tag = ds_name.split("_")[0]
-                    cfg = dict(depth_model_config(8, vocab_size=1024, context_length=1024).to_dict(),
-                               name=f"d8-{tag}")
-                    ov = dict(
-                        model_config=cfg,
-                        batch_size=batch_size,
-                        eval_batch_size=64,
-                        num_train_sequences=batch_size * (steps + 10),
-                        num_epochs=1.0,
-                        stop_at_step=steps,
-                        num_evals=6,
-                        learning_rate=3e-3,
-                        weight_decay=0.1,
-                        pad_token_id=0,
-                        num_micro_batches=micro,
-                        torch_compile_mode="default",
-                        run_name=f"bench-{gpu.lower()}-d8-b{batch_size}m{micro}-{tag}-{steps}s",
-                        model_seed=1001,
-                        batch_order_seed=1,
-                        latest_checkpoint_frequency=1000,
-                    )
-                    calls.append((gpu, ds_name, fn.spawn(ov, expt, ds_name, keep_weights=False, run_id=app_name)))
-            for gpu, ds_name, call in calls:
+            calls = []
+            for gpu, ds_name, m in specs:
+                fn = fn_by_gpu[gpu]
+                tag = ds_name.split("_")[0]
+                cfg = dict(depth_model_config(8, vocab_size=1024, context_length=1024).to_dict(),
+                           name=f"d8-{tag}")
+                ov = dict(
+                    model_config=cfg,
+                    batch_size=batch_size,
+                    eval_batch_size=64,
+                    num_train_sequences=batch_size * (steps + 10),
+                    num_epochs=1.0,
+                    stop_at_step=steps,
+                    num_evals=6,
+                    learning_rate=3e-3,
+                    weight_decay=0.1,
+                    pad_token_id=0,
+                    num_micro_batches=m,
+                    torch_compile_mode="default",
+                    run_name=f"bench-{gpu.lower()}-d8-b{batch_size}m{m}-{tag}-{steps}s",
+                    model_seed=1001,
+                    batch_order_seed=1,
+                    latest_checkpoint_frequency=1000,
+                )
+                calls.append((gpu, ds_name, m, fn.spawn(ov, expt, ds_name, keep_weights=False, run_id=app_name)))
+            for gpu, ds_name, m, call in calls:
                 res = call.get()
                 res["requested_gpu"] = gpu
+                res["micro"] = m
                 results.append(res)
     print(json.dumps(results, indent=2), flush=True)
     return results
@@ -418,6 +429,13 @@ if __name__ == "__main__":
     elif cmd == "bench_d8":
         steps = int(sys.argv[2]) if len(sys.argv) > 2 else 600
         bench_d8(steps=steps)
+    elif cmd == "bench_d8_compiled":
+        steps = int(sys.argv[2]) if len(sys.argv) > 2 else 600
+        bench_d8(
+            steps=steps,
+            expt="bench-d8-compiled",
+            extra_specs=[("H100", "pm1024-h1lo_ctx1024", 1)],
+        )
     elif cmd == "pull":
         pull_expt(sys.argv[2], sys.argv[3])
     elif cmd == "status":

@@ -655,7 +655,9 @@ def train(config):
     )
 
     num_cuda_devices = torch.cuda.device_count()
-    torch_compile_enabled = num_cuda_devices == 1 and config.num_micro_batches == 1
+    torch_compile_enabled = num_cuda_devices == 1 and (
+        config.num_micro_batches == 1 or config.torch_compile_mode == "default"
+    )
     torch_compile_mode = config.torch_compile_mode if torch_compile_enabled else None
     device = "cuda:0" if num_cuda_devices > 0 else "cpu"
 
@@ -669,8 +671,7 @@ def train(config):
         return completed_model
 
     print(f"Found {num_cuda_devices} CUDA devices; using {device}")
-    if config.num_micro_batches > 1:
-        assert not torch_compile_enabled
+    if config.num_micro_batches > 1 and not torch_compile_enabled:
         print("Skipping torch.compile because num_micro_batches > 1.")
     base_model = build_model(config, device=device)
     base_model.train()
@@ -847,7 +848,7 @@ def train(config):
                 current_loss_tensor = None
                 for micro_batch in range(config.num_micro_batches):
                     input_ids = batch_at(train_batches, step * config.num_micro_batches + micro_batch).to(device)
-                    if torch_compile_enabled and hasattr(
+                    if torch_compile_enabled and torch_compile_mode != "default" and hasattr(
                         torch.compiler,
                         "cudagraph_mark_step_begin",
                     ):
