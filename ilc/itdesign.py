@@ -1,0 +1,290 @@
+import ctypes
+import dataclasses
+import json
+import os
+import time
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+
+from ilc.bytebase import NAME as BASE_NAME, SEQ_LEN, SPECIALS
+from ilc.byteit import (
+    VOCAB,
+    ByteMergeTok,
+    encode_chunk,
+    encode_worker_init,
+    kn_bigram_val_bpb,
+    load_lib,
+    sample_fineweb,
+)
+from ilc.fineweb import CPU_EXCLUDE, FILENAME as FW_FILE, OUT_DIR as FW_DIR
+from ilc.puremerge import D_REF_RATIO, SAMPLE_MB, v_eff_ridge
+from ilc.retokenize import git_commit
+from ilc.submit import CPU_RAMBO, DATA, ROOT, submit_target
+
+OUT_DIR = f"{ROOT}/itdesign"
+D_REF_32K = 32_729_909.0
+H_REF = 1.2
+
+CANDIDATES = (
+    dict(
+        name="pm1024-it-ldata",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.0753, w_br=0.0196, w_bg=6e-8, w_v=0.0,
+        note="Exact fitted d6 L_data gradient (full c_T + Branch + dK_bg)",
+    ),
+    dict(
+        name="pm1024-it-ldata-mid",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.035, w_br=0.010, w_bg=1e-7, w_v=0.0,
+        note="Moderate c_T/Branch penalty + dK_bg (keeps delta<0 across merges)",
+    ),
+    dict(
+        name="pm1024-it-h1bg",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=2e-7, w_v=0.0,
+        note="Fitted (H0/cT, H1/cT) + bigram-split penalty dK_bg",
+    ),
+    dict(
+        name="pm1024-it-h1bg-hi",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=1e-6, w_v=0.0,
+        note="Fitted (H0/cT, H1/cT) + strong bigram-split penalty dK_bg",
+    ),
+    dict(
+        name="pm1024-it-s0s1",
+        w_m=0.0, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0,
+        note="Pure lag-MI approximation objective (0.0558 dS + 0.0940 dS1)",
+    ),
+    dict(
+        name="pm1024-it-s1only",
+        w_m=0.0, w_s=0.0, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0,
+        note="Pure contextual suffix+prefix KL (min dS1)",
+    ),
+    dict(
+        name="pm1024-it-c25-s1",
+        w_m=0.08, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=1e-7, w_v=0.0,
+        note="Matched-c_T to BPE (~2.4-2.5) optimizing H0/cT + H1/cT + dK_bg",
+    ),
+    dict(
+        name="pm1024-it-c25-bg",
+        w_m=0.15, w_s=0.0558, w_s1=0.0940, w_ct=0.0, w_br=0.0, w_bg=5e-7, w_v=0.0,
+        note="Matched-c_T to BPE (~2.4-2.5) with stronger dK_bg simplicity bias",
+    ),
+)
+
+_STATE = {}
+
+
+def predict_d6(row: dict) -> dict:
+    h1_600 = row["H1_bpb_100k"] - 0.011
+    gap_600 = row["Gap1_32k_100k"] * 3.05
+    lc = 0.889239 + 0.055758 * row["H0_bpb"] + 0.094038 * h1_600 + 0.075270 * row["c_T"]
+    de_2v = 0.059722 + 0.019598 * row["branch_1p2"] + 1.007411 * gap_600
+    de_3v = 0.046830 + 2.1e-5 * row["V_eff_32k_d384"] + 0.010888 * row["branch_1p2"] + 2.100025 * gap_600
+    return dict(
+        pred_L_comp=round(lc, 5),
+        pred_Delta_2v=round(de_2v, 5),
+        pred_Delta_3v=round(de_3v, 5),
+        pred_L_data_2v=round(lc + de_2v, 5),
+        pred_L_data_3v=round(lc + de_3v, 5),
+    )
+
+
+def _train_worker(spec):
+    t0 = time.time()
+    seq = _STATE["seq"]
+    work = seq.copy()
+    n_merges = VOCAB - (SPECIALS + 256)
+    oa = np.empty(n_merges, dtype=np.uint16)
+    ob = np.empty(n_merges, dtype=np.uint16)
+    oc = np.empty(n_merges, dtype=np.int64)
+    os_ = np.empty(n_merges, dtype=np.float64)
+    n_bytes = float(np.sum(work >= SPECIALS))
+    tau_bg = n_bytes / D_REF_32K
+    d_eff = D_REF_RATIO * n_bytes
+    lib = load_lib()
+    made = lib.train_it_merges(
+        work.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        len(work), VOCAB,
+        spec["w_m"], spec["w_s"], spec["w_s1"], spec["w_ct"], spec["w_br"], spec["w_bg"], spec["w_v"],
+        tau_bg, d_eff, H_REF,
+        oa.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        ob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        oc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        os_.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    if made != n_merges:
+        raise RuntimeError(f"{spec['name']}: train_it_merges returned {made}")
+    merges = list(zip(oa.tolist(), ob.tolist()))
+    pos_idx = [i for i, s in enumerate(os_.tolist()) if s >= 0.0]
+    first_pos = pos_idx[0] if pos_idx else None
+    meta = dict(
+        spec=spec,
+        sample_bytes=int(n_bytes),
+        tau_bg=tau_bg,
+        d_eff=d_eff,
+        first_positive_merge=first_pos,
+        min_merge_count=int(oc.min()),
+        p10_merge_count=float(np.percentile(oc, 10)),
+        first_merge=dict(a=merges[0][0], b=merges[0][1], count=int(oc[0]), score=float(os_[0])),
+        last_merge=dict(a=merges[-1][0], b=merges[-1][1], count=int(oc[-1]), score=float(os_[-1])),
+        elapsed_s=round(time.time() - t0, 2),
+        git_commit=git_commit(),
+        created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+    )
+    tok = ByteMergeTok(spec["name"], merges, meta)
+    out_path = Path(_STATE["tok_dir"]) / f"{spec['name']}.json"
+    tok.save(out_path)
+    print(dict(
+        trained=spec["name"],
+        first_pos=first_pos,
+        min_cnt=meta["min_merge_count"],
+        p10_cnt=round(meta["p10_merge_count"], 1),
+        top10=[tok.pieces[SPECIALS + 256 + i].decode("latin1") for i in range(10)],
+        elapsed_s=meta["elapsed_s"],
+    ), flush=True)
+    return str(out_path)
+
+
+def _bg_counts(sl, offs, nrows):
+    arr = np.asarray(sl[:int(offs[nrows])], dtype=np.int64)
+    ends = offs[1:nrows + 1] - 1
+    mask = np.ones(len(arr) - 1, dtype=bool)
+    mask[ends[:-1]] = False
+    a, b = arr[:-1][mask], arr[1:][mask]
+    ok = (a >= SPECIALS) & (b >= SPECIALS)
+    return np.bincount(a[ok] * VOCAB + b[ok], minlength=VOCAB * VOCAB)
+
+
+def explore_candidates(
+    fineweb_gz: str = f"{FW_DIR}/{FW_FILE}",
+    out_dir: str = OUT_DIR,
+    data_root: str = DATA,
+    sample_mb: int = SAMPLE_MB,
+    profile_rows: int = 100_000,
+    workers: int = 16,
+    run_id: str = "",
+) -> dict:
+    t0 = time.time()
+    out = Path(out_dir).expanduser()
+    tdir = out / "tokenizers"
+    tdir.mkdir(parents=True, exist_ok=True)
+    load_lib()
+
+    stride = max(1, int(14_000 // sample_mb))
+    seq, kept, seen = sample_fineweb(Path(fineweb_gz).expanduser(), sample_mb * 1_000_000, stride=stride)
+    print(dict(run_id=run_id, node=os.uname().nodename, cpus=os.cpu_count(),
+               sample_mb=round(len(seq) / 1e6, 2), docs_kept=kept, stride=stride), flush=True)
+
+    _STATE["seq"] = seq
+    _STATE["tok_dir"] = str(tdir)
+    need = [s for s in CANDIDATES if not (tdir / f"{s['name']}.json").exists()]
+    if need:
+        with get_context("fork").Pool(min(len(need), workers)) as pool:
+            pool.map(_train_worker, need)
+    _STATE.clear()
+
+    tok_paths = [str(tdir / f"{s['name']}.json") for s in CANDIDATES]
+    base_root = Path(data_root).expanduser() / BASE_NAME
+
+    encoded = {}
+    for split, nrows, chunk in (("val", None, 100), ("train", profile_rows, 2000)):
+        src = base_root / split
+        offs = np.load(src / "offsets.npy", mmap_mode="r")
+        n = len(offs) - 1 if nrows is None else min(nrows, len(offs) - 1)
+        spans = [(s, min(s + chunk, n)) for s in range(0, n, chunk)]
+        parts = {Path(p).stem: [] for p in tok_paths}
+        lens_parts = {Path(p).stem: [] for p in tok_paths}
+        rb_parts = []
+        with get_context("fork").Pool(min(workers, len(spans)), initializer=encode_worker_init,
+                                      initargs=(tok_paths, str(src))) as pool:
+            for _, out_map, rb in pool.imap(encode_chunk, spans):
+                rb_parts.append(rb)
+                for nm, (t_arr, l_arr) in out_map.items():
+                    parts[nm].append(t_arr)
+                    lens_parts[nm].append(l_arr)
+        rbytes = np.concatenate(rb_parts).astype(np.int64)
+        encoded[split] = {}
+        for nm in parts:
+            t_all = np.concatenate(parts[nm])
+            l_all = np.concatenate(lens_parts[nm])
+            offs_all = np.zeros(len(l_all) + 1, dtype=np.int64)
+            np.cumsum(l_all, out=offs_all[1:])
+            encoded[split][nm] = (t_all, offs_all, rbytes)
+        print(dict(encoded_split=split, rows=n, elapsed_s=round(time.time() - t0, 1)), flush=True)
+
+    rows = []
+    for s in CANDIDATES:
+        nm = s["name"]
+        tok = ByteMergeTok.load(tdir / f"{nm}.json")
+        tr_t, tr_o, tr_rb = encoded["train"][nm]
+        va_t, va_o, va_rb = encoded["val"][nm]
+        va_bytes = int(va_rb.sum())
+
+        by_n = {}
+        for nr in (32_000, profile_rows):
+            offs = tr_o[:nr + 1]
+            sl = tr_t[:int(offs[-1])]
+            tb = int(tr_rb[:nr].sum())
+            c = np.bincount(sl, minlength=VOCAB)[SPECIALS:].astype(np.float64)
+            n = float(c.sum())
+            p = c[c > 0] / n
+            h0 = float(-(p * np.log2(p)).sum())
+            h25 = float(np.log2((p ** 2.5).sum()) / -1.5)
+            ct = tb / n
+            kn = kn_bigram_val_bpb(sl, offs, va_t, va_o, va_bytes, vocab=VOCAB)
+            by_n[str(nr)] = dict(
+                c_T=ct, H0=h0, H25=h25, H0_bpb=h0 / ct, H1_bpb=kn["kn_bigram_bpb"],
+                V_eff_d384=v_eff_ridge(c, tb, ct, d=384),
+                branch_1p2=(2.0 ** (ct * H_REF)) / ct,
+                val_bg_oov=kn["val_bg_oov_rate"],
+                rare_merges_lt100=int(np.sum((c[256:] > 0) & (c[256:] < 100))),
+                types_used=int((c > 0).sum()),
+            )
+        bg32 = _bg_counts(tr_t, tr_o, 32_000)
+        r32, r100 = by_n["32000"], by_n[str(profile_rows)]
+        gap_32_100 = r32["H1_bpb"] - r100["H1_bpb"]
+        row = dict(
+            name=nm,
+            note=s["note"],
+            first_pos=tok.meta.get("first_positive_merge"),
+            min_fw_cnt=tok.meta.get("min_merge_count"),
+            c_T=r100["c_T"],
+            H0=r100["H0"],
+            H25=r100["H25"],
+            H0_bpb=r100["H0_bpb"],
+            H1_bpb_100k=r100["H1_bpb"],
+            H1_bpb_32k=r32["H1_bpb"],
+            Gap1_32k_100k=gap_32_100,
+            V_eff_32k_d384=r32["V_eff_d384"],
+            branch_1p2=r100["branch_1p2"],
+            val_bg_oov_32k=r32["val_bg_oov"],
+            dist_bg_32k=int((bg32 > 0).sum()),
+            rare_merges_32k=r32["rare_merges_lt100"],
+            mean_tok=float(np.diff(tr_o).mean()),
+            top15=[tok.pieces[SPECIALS + 256 + i].decode("latin1") for i in range(15)],
+        )
+        row.update(predict_d6(row))
+        rows.append(row)
+        print(f"{nm:20s} c_T={row['c_T']:.3f} H0/cT={row['H0_bpb']:.3f} H1={row['H1_bpb_100k']:.3f} "
+              f"Gap1(32,100)={row['Gap1_32k_100k']:.4f} oov={row['val_bg_oov_32k']:.5f} "
+              f"Veff={row['V_eff_32k_d384']:5.1f} rare={row['rare_merges_32k']:3d} "
+              f"-> pred Lc={row['pred_L_comp']:.4f} Ld2={row['pred_L_data_2v']:.4f} Ld3={row['pred_L_data_3v']:.4f}",
+              flush=True)
+
+    payload = dict(sample_mb=sample_mb, profile_rows=profile_rows, rows=rows, elapsed_s=round(time.time() - t0, 1))
+    (out / "candidates_scorecard.json").write_text(json.dumps(payload, indent=1) + "\n")
+    return payload
+
+
+def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB):
+    cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="01:00:00", mem="64G",
+                              cpus_per_task=32)
+    return submit_target("itdesign", f"explore-it1024-{sample_mb}mb", "ilc.itdesign:explore_candidates",
+                         dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=32), cpu, dry_run=dry_run)
+
+
+if __name__ == "__main__":
+    import sys
+    dry = sys.argv[1:2] != ["submit"]
+    job = submit(dry_run=dry)
+    if job is not None:
+        print("explore-it1024", job.id, job.run_id, job.log, flush=True)

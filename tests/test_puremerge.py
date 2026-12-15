@@ -91,6 +91,54 @@ class PureMergeTests(unittest.TestCase):
         self.assertEqual(made_m, 1)
         self.assertLess(scores_m[0], 50.0)
 
+    def test_train_it_merges_exact_and_scale_invariant(self):
+        lib = load_lib()
+        rng = np.random.default_rng(11)
+        words = [b"the ", b"of ", b"and ", b"to ", b"in ", b"that ", b"is ", b"for ",
+                 b"your ", b"nation ", b"ghost ", b"quick ", b"brown ", b"fox ", b"12345 "]
+        probs = np.array([15, 13, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2.5, 2, 1.5, 1], dtype=np.float64)
+        probs /= probs.sum()
+        chunks = [words[i] for i in rng.choice(len(words), size=2500, p=probs)]
+        raw = np.frombuffer(b"".join(chunks), dtype=np.uint8)
+        seq1 = np.concatenate([(raw.astype(np.uint16) + SPECIALS), np.array([EOS], dtype=np.uint16)])
+        seq1[1000] = EOS
+        seq2 = np.concatenate([seq1, seq1])
+
+        def run_it(seq, n_merges, w_m, w_s, w_s1, w_ct, w_br, w_bg, w_v):
+            work = seq.copy()
+            oa = np.empty(n_merges, dtype=np.uint16)
+            ob = np.empty(n_merges, dtype=np.uint16)
+            oc = np.empty(n_merges, dtype=np.int64)
+            os_ = np.empty(n_merges, dtype=np.float64)
+            nb = float(np.sum(work >= SPECIALS))
+            tau_bg = (1.0 / 32_730_000.0) * nb
+            d_eff = D_REF_RATIO * nb
+            made = lib.train_it_merges(
+                work.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                len(work), SPECIALS + 256 + n_merges,
+                w_m, w_s, w_s1, w_ct, w_br, w_bg, w_v,
+                tau_bg, d_eff, 1.2,
+                oa.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                oc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                os_.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            return made, list(zip(oa[:made].tolist(), ob[:made].tolist())), os_[:made].tolist()
+
+        _, m_bpe, _ = run_pure(seq1, 10, "dM", 0.0)
+        _, m_it_bpe, _ = run_it(seq1, 10, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        self.assertEqual(m_bpe, m_it_bpe)
+
+        _, m_s1, _ = run_pure(seq1, 10, "dS1", 0.0)
+        _, m_it_s1, _ = run_it(seq1, 10, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        self.assertEqual(m_s1, m_it_s1)
+
+        _, m1, s1 = run_it(seq1, 10, 0.0, 0.0558, 0.0940, 0.035, 0.010, 1e-7, 0.0)
+        _, m2, s2 = run_it(seq2, 10, 0.0, 0.0558, 0.0940, 0.035, 0.010, 1e-7, 0.0)
+        self.assertEqual(m1, m2)
+        for x, y in zip(s1, s2):
+            self.assertAlmostEqual(x, y, places=8)
+
 
 if __name__ == "__main__":
     unittest.main()
