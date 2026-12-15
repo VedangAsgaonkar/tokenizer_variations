@@ -20,7 +20,7 @@ from ilc.byteit import (
 )
 from ilc.fineweb import CPU_EXCLUDE, FILENAME as FW_FILE, OUT_DIR as FW_DIR
 from ilc.puremerge import D_REF_RATIO, SAMPLE_MB, v_eff_ridge
-from ilc.retokenize import git_commit
+from ilc.retokenize import BOS, EOS, PAD, git_commit, sha256, write_split
 from ilc.submit import CPU_RAMBO, DATA, ROOT, submit_target
 
 OUT_DIR = f"{ROOT}/itdesign"
@@ -301,6 +301,106 @@ def explore_candidates(
     return payload
 
 
+SELECTED = ("pm1024-it-ldata", "pm1024-it-s1only", "pm1024-simp-bg")
+
+
+def encode_and_profile_selected(
+    names: list = list(SELECTED),
+    tok_dir: str = f"{OUT_DIR}/tokenizers",
+    out_root: str = DATA,
+    report_path: str = f"{OUT_DIR}/selected_600k_features.json",
+    train_rows: int = 600_000,
+    workers: int = 32,
+    run_id: str = "",
+) -> dict:
+    t0 = time.time()
+    tdir = Path(tok_dir).expanduser()
+    tok_paths = [str(tdir / f"{nm}.json") for nm in names]
+    base_root = Path(out_root).expanduser() / BASE_NAME
+    print(dict(run_id=run_id, node=os.uname().nodename, names=list(names), train_rows=train_rows), flush=True)
+
+    for split, nrows, chunk in (("val", None, 100), ("train", train_rows, 5000)):
+        src = base_root / split
+        offs = np.load(src / "offsets.npy", mmap_mode="r")
+        n = len(offs) - 1 if nrows is None else min(nrows, len(offs) - 1)
+        spans = [(s, min(s + chunk, n)) for s in range(0, n, chunk)]
+        parts = {nm: [] for nm in names}
+        lens_parts = {nm: [] for nm in names}
+        rb_parts = []
+        with get_context("fork").Pool(min(workers, len(spans)), initializer=encode_worker_init,
+                                      initargs=(tok_paths, str(src))) as pool:
+            for _, out_map, rb in pool.imap(encode_chunk, spans):
+                rb_parts.append(rb)
+                for nm, (t_arr, l_arr) in out_map.items():
+                    parts[nm].append(t_arr)
+                    lens_parts[nm].append(l_arr)
+        rbytes = np.concatenate(rb_parts)
+        for nm, tp in zip(names, tok_paths):
+            t_all = np.concatenate(parts[nm])
+            l_all = np.concatenate(lens_parts[nm])
+            out_dir = Path(out_root).expanduser() / f"{nm}_ctx{SEQ_LEN}" / split
+            meta = dict(
+                pad_multiple=128, pad_id=PAD, bos_id=BOS, eos_id=EOS,
+                git_commit=git_commit(), created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                roundtrip_mismatches=0, retokenized=True, source_dataset=str(src),
+                vocab_size=VOCAB, tag=nm, tokenizer=Path(tp).name, tokenizer_sha256=sha256(Path(tp)),
+                data_seed=42, source_rows=f"first {n} rows of {BASE_NAME}/{split}",
+            )
+            write_split(out_dir, t_all, l_all, rbytes, SEQ_LEN, meta)
+        print(dict(written_split=split, rows=n, elapsed_s=round(time.time() - t0, 1)), flush=True)
+
+    rows = []
+    for nm in names:
+        root = Path(out_root).expanduser() / f"{nm}_ctx{SEQ_LEN}"
+        tr_t = np.memmap(root / "train/tokens.bin", dtype=np.uint16, mode="r")
+        tr_o = np.load(root / "train/offsets.npy")
+        tr_rb = np.load(root / "train/row_bytes.npy").astype(np.int64)
+        va_t = np.asarray(np.memmap(root / "val/tokens.bin", dtype=np.uint16, mode="r"))
+        va_o = np.load(root / "val/offsets.npy")
+        va_bytes = int(np.load(root / "val/row_bytes.npy").astype(np.int64).sum())
+        by_n = {}
+        for nr in (32_000, train_rows):
+            offs = tr_o[:nr + 1]
+            sl = np.asarray(tr_t[:int(offs[-1])])
+            tb = int(tr_rb[:nr].sum())
+            c = np.bincount(sl, minlength=VOCAB)[SPECIALS:].astype(np.float64)
+            n = float(c.sum())
+            p = c[c > 0] / n
+            h0 = float(-(p * np.log2(p)).sum())
+            h25 = float(np.log2((p ** 2.5).sum()) / -1.5)
+            ct = tb / n
+            kn = kn_bigram_val_bpb(sl, offs, va_t, va_o, va_bytes, vocab=VOCAB)
+            by_n[str(nr)] = dict(
+                rows=nr, bytes=tb, tokens=int(n), c_T=ct, H0=h0, H25=h25, H0_bpb=h0 / ct,
+                H1_bpb=kn["kn_bigram_bpb"], V_eff_d384=v_eff_ridge(c, tb, ct, d=384),
+                V_eff_d512=v_eff_ridge(c, tb, ct, d=512), branch_1p2=(2.0 ** (ct * H_REF)) / ct,
+                types_used=int((c > 0).sum()), val_bg_oov=kn["val_bg_oov_rate"],
+            )
+        r32, r600 = by_n["32000"], by_n[str(train_rows)]
+        gap600 = r32["H1_bpb"] - r600["H1_bpb"]
+        lc = 0.889239 + 0.055758 * r600["H0_bpb"] + 0.094038 * r600["H1_bpb"] + 0.075270 * r600["c_T"]
+        de2 = 0.059722 + 0.019598 * r600["branch_1p2"] + 1.007411 * gap600
+        de3 = 0.046830 + 2.1e-5 * r32["V_eff_d384"] + 0.010888 * r600["branch_1p2"] + 2.100025 * gap600
+        row = dict(
+            name=nm, c_T=r600["c_T"], H0=r600["H0"], H25=r600["H25"], H0_bpb=r600["H0_bpb"],
+            H1_bpb_600k=r600["H1_bpb"], H1_bpb_32k=r32["H1_bpb"], Gap1_32k_600k=gap600,
+            V_eff_32k_d384=r32["V_eff_d384"], V_eff_600k_d384=r600["V_eff_d384"],
+            branch_1p2=r600["branch_1p2"], by_n=by_n,
+            pred_L_comp=round(lc, 5), pred_Delta_2v=round(de2, 5), pred_Delta_3v=round(de3, 5),
+            pred_L_data_2v=round(lc + de2, 5), pred_L_data_3v=round(lc + de3, 5),
+        )
+        rows.append(row)
+        print(f"EXACT 600k {nm:18s} c_T={row['c_T']:.3f} H0/cT={row['H0_bpb']:.3f} H1_600k={row['H1_bpb_600k']:.3f} "
+              f"Gap1(32,600)={gap600:.4f} Veff={row['V_eff_32k_d384']:.1f} -> "
+              f"pred Lc={row['pred_L_comp']:.4f} Ld2={row['pred_L_data_2v']:.4f} Ld3={row['pred_L_data_3v']:.4f}",
+              flush=True)
+
+    rp = Path(report_path).expanduser()
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps(dict(rows=rows, elapsed_s=round(time.time() - t0, 1)), indent=1) + "\n")
+    return dict(rows=rows)
+
+
 def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB, suite="base"):
     cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="01:00:00", mem="64G",
                               cpus_per_task=32)
@@ -308,8 +408,21 @@ def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB, suite="base"
                          dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=32, suite=suite), cpu, dry_run=dry_run)
 
 
+def submit_encode(dry_run=True, train_rows=600_000):
+    cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="01:00:00", mem="64G",
+                              cpus_per_task=32)
+    return submit_target("itdesign", f"encode-sel3-{train_rows}", "ilc.itdesign:encode_and_profile_selected",
+                         dict(names=list(SELECTED), train_rows=train_rows, workers=32), cpu, dry_run=dry_run)
+
+
 if __name__ == "__main__":
     import sys
+    if sys.argv[1:2] == ["encode"]:
+        dry = sys.argv[2:3] != ["submit"]
+        job = submit_encode(dry_run=dry)
+        if job is not None:
+            print("encode-sel3", job.id, job.run_id, job.log, flush=True)
+        raise SystemExit(0)
     dry = sys.argv[1:2] != ["submit"]
     suite = sys.argv[2] if len(sys.argv) > 2 else "base"
     job = submit(dry_run=dry, suite=suite)
