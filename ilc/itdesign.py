@@ -430,11 +430,11 @@ def encode_and_profile_selected(
     return dict(rows=rows)
 
 
-def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB, suite="base"):
+def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB, suite="base", cpus=16):
     cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="01:00:00", mem="64G",
-                              cpus_per_task=32)
+                              cpus_per_task=cpus)
     return submit_target("itdesign", f"explore-{suite}-{sample_mb}mb", "ilc.itdesign:explore_candidates",
-                         dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=32, suite=suite), cpu, dry_run=dry_run)
+                         dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=cpus, suite=suite), cpu, dry_run=dry_run)
 
 
 def submit_encode(dry_run=True, train_rows=600_000):
