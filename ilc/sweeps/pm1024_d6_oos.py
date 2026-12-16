@@ -87,29 +87,29 @@ def make_item(tok: str, regime: str, lr: float, wd: float, seed: int) -> tuple[d
     return ov, ds_name(tok)
 
 
-def stage1_points() -> list[tuple[str, str, float, float, int]]:
+def stage1_points(toks: tuple[str, ...] = TOKS) -> list[tuple[str, str, float, float, int]]:
     pts = []
-    for tok in TOKS:
+    for tok in toks:
         for regime, spec in REGIMES.items():
             for lr, wd in spec["grid"]:
                 pts.append((tok, regime, lr, wd, 1))
     return pts
 
 
-def group_points(pts: list[tuple[str, str, float, float, int]], by_tok_only: bool = False) -> list[list[tuple[dict, str]]]:
+def group_points(pts: list[tuple[str, str, float, float, int]], by_tok_only: bool = False, toks: tuple[str, ...] = TOKS) -> list[list[tuple[dict, str]]]:
     if by_tok_only:
         groups_t: dict[str, list[tuple[dict, str]]] = {}
         for tok, regime, lr, wd, seed in pts:
             groups_t.setdefault(tok, []).append(make_item(tok, regime, lr, wd, seed))
-        return [groups_t[tok] for tok in TOKS if tok in groups_t]
+        return [groups_t[tok] for tok in toks if tok in groups_t]
     groups: dict[tuple[str, str], list[tuple[dict, str]]] = {}
     for tok, regime, lr, wd, seed in pts:
         groups.setdefault((tok, regime), []).append(make_item(tok, regime, lr, wd, seed))
-    order = [(tok, reg) for reg in ("comp", "data") for tok in TOKS if (tok, reg) in groups]
+    order = [(tok, reg) for reg in ("comp", "data") for tok in toks if (tok, reg) in groups]
     return [groups[k] for k in order]
 
 
-def load_local_results(local_dir: str) -> dict[tuple[str, str, float, float, int], float]:
+def load_local_results(local_dir: str, toks: tuple[str, ...] = TOKS) -> dict[tuple[str, str, float, float, int], float]:
     root = Path(local_dir)
     out = {}
     for p in root.rglob("result.pkl"):
@@ -117,7 +117,7 @@ def load_local_results(local_dir: str) -> dict[tuple[str, str, float, float, int
         if not m:
             continue
         tok, _, _, regime, _, _, lr_s, wd_s, seed_s = m.groups()
-        if tok not in TOKS:
+        if tok not in toks:
             continue
         obj = pickle.loads(p.read_bytes())
         bpb = obj.get("val_bpb")
@@ -130,12 +130,12 @@ def _idx(ladder: tuple[float, ...], val: float) -> int:
     return min(range(len(ladder)), key=lambda i: abs(ladder[i] - val))
 
 
-def stage2_points(local_dir: str, speculate_seeds: bool = False) -> tuple[list[tuple[str, str, float, float, int]], list[dict]]:
-    res = load_local_results(local_dir)
+def stage2_points(local_dir: str, speculate_seeds: bool = False, toks: tuple[str, ...] = TOKS) -> tuple[list[tuple[str, str, float, float, int]], list[dict]]:
+    res = load_local_results(local_dir, toks=toks)
     pts = []
     summary = []
     seen = set(res.keys())
-    for tok in TOKS:
+    for tok in toks:
         for regime in ("comp", "data"):
             cell = {(lr, wd): bpb for (t, r, lr, wd, s), bpb in res.items() if t == tok and r == regime and s == 1}
             if not cell:
@@ -191,17 +191,19 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-detach", action="store_true")
     p.add_argument("--speculate-seeds", action="store_true")
+    p.add_argument("--toks", default="")
     args = p.parse_args()
+    toks = tuple(t.strip() for t in args.toks.split(",") if t.strip()) if args.toks else TOKS
 
     if args.cmd == "list":
-        pts = stage1_points()
-        groups = group_points(pts)
+        pts = stage1_points(toks)
+        groups = group_points(pts, toks=toks)
         print(f"expt={EXPT} total={len(pts)} groups={len(groups)}")
         for i, g in enumerate(groups):
             print(f"  group {i}: n={len(g)} ds={g[0][1]} first={g[0][0]['run_name']}")
     elif args.cmd == "status":
         done = sorted(completed_runs(EXPT))
-        s1 = {run_name(*pt) for pt in stage1_points()}
+        s1 = {run_name(*pt) for pt in stage1_points(toks)}
         by_group = {}
         for r in done:
             m = RUN_RE.match(r)
@@ -211,7 +213,7 @@ def main():
         print(json.dumps(dict(expt=EXPT, total_done=len(done), stage1_done=len(s1 & set(done)),
                               stage1_total=len(s1), by_group=by_group), indent=2))
     elif args.cmd == "launch-stage1":
-        groups = group_points(stage1_points())
+        groups = group_points(stage1_points(toks), toks=toks)
         if args.dry_run:
             print(json.dumps(dict(expt=EXPT, gpu=args.gpu, groups=[len(g) for g in groups],
                                   total=sum(len(g) for g in groups)), indent=2))
@@ -225,8 +227,8 @@ def main():
     elif args.cmd in ("plan-stage2", "launch-stage2"):
         if not args.local_dir:
             raise SystemExit("--local-dir required")
-        pts, summary = stage2_points(args.local_dir, speculate_seeds=args.speculate_seeds)
-        groups = group_points(pts, by_tok_only=False)
+        pts, summary = stage2_points(args.local_dir, speculate_seeds=args.speculate_seeds, toks=toks)
+        groups = group_points(pts, by_tok_only=False, toks=toks)
         print(json.dumps(dict(summary=summary, pending=len(pts), groups=[len(g) for g in groups]), indent=2), flush=True)
         if args.cmd == "launch-stage2" and not args.dry_run and groups:
             out = launch_grouped(groups, EXPT, gpu=args.gpu, max_parallel=args.max_parallel, detach=not args.no_detach)

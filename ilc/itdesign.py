@@ -419,21 +419,19 @@ def encode_and_profile_selected(
             )
         r32, r600 = by_n["32000"], by_n[str(train_rows)]
         gap600 = r32["H1_bpb"] - r600["H1_bpb"]
-        lc = 0.889239 + 0.055758 * r600["H0_bpb"] + 0.094038 * r600["H1_bpb"] + 0.075270 * r600["c_T"]
-        de2 = 0.059722 + 0.019598 * r600["branch_1p2"] + 1.007411 * gap600
-        de3 = 0.046830 + 2.1e-5 * r32["V_eff_d384"] + 0.010888 * r600["branch_1p2"] + 2.100025 * gap600
+        lc = 1.224912 + 0.042350 * r600["H0_bpb"] + 0.081390 * r600["H1_bpb"] - 0.185880 / r600["c_T"]
+        de = 0.045520 + 0.000027 * r32["V_eff_d384"] + 0.008785 * r600["branch_1p2"] + 2.260539 * gap600
         row = dict(
             name=nm, c_T=r600["c_T"], H0=r600["H0"], H25=r600["H25"], H0_bpb=r600["H0_bpb"],
             H1_bpb_600k=r600["H1_bpb"], H1_bpb_32k=r32["H1_bpb"], Gap1_32k_600k=gap600,
             V_eff_32k_d384=r32["V_eff_d384"], V_eff_600k_d384=r600["V_eff_d384"],
             branch_1p2=r600["branch_1p2"], by_n=by_n,
-            pred_L_comp=round(lc, 5), pred_Delta_2v=round(de2, 5), pred_Delta_3v=round(de3, 5),
-            pred_L_data_2v=round(lc + de2, 5), pred_L_data_3v=round(lc + de3, 5),
+            pred_L_comp_8tok=round(lc, 5), pred_Delta_8tok=round(de, 5), pred_L_data_8tok=round(lc + de, 5),
         )
         rows.append(row)
         print(f"EXACT 600k {nm:18s} c_T={row['c_T']:.3f} H0/cT={row['H0_bpb']:.3f} H1_600k={row['H1_bpb_600k']:.3f} "
               f"Gap1(32,600)={gap600:.4f} Veff={row['V_eff_32k_d384']:.1f} -> "
-              f"pred Lc={row['pred_L_comp']:.4f} Ld2={row['pred_L_data_2v']:.4f} Ld3={row['pred_L_data_3v']:.4f}",
+              f"pred Lc={row['pred_L_comp_8tok']:.4f} De={row['pred_Delta_8tok']:.4f} Ld={row['pred_L_data_8tok']:.4f}",
               flush=True)
 
     rp = Path(report_path).expanduser()
@@ -449,20 +447,24 @@ def submit(dry_run=True, profile_rows=100_000, sample_mb=SAMPLE_MB, suite="base"
                          dict(profile_rows=profile_rows, sample_mb=sample_mb, workers=cpus, suite=suite), cpu, dry_run=dry_run)
 
 
-def submit_encode(dry_run=True, train_rows=600_000):
+def submit_encode(dry_run=True, train_rows=600_000, names=None, tag="sel3", cpus=16):
+    sel = list(SELECTED) if names is None else list(names)
     cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="01:00:00", mem="64G",
-                              cpus_per_task=32)
-    return submit_target("itdesign", f"encode-sel3-{train_rows}", "ilc.itdesign:encode_and_profile_selected",
-                         dict(names=list(SELECTED), train_rows=train_rows, workers=32), cpu, dry_run=dry_run)
+                              cpus_per_task=cpus)
+    rpath = f"{OUT_DIR}/{tag}_600k_features.json"
+    return submit_target("itdesign", f"encode-{tag}-{train_rows}", "ilc.itdesign:encode_and_profile_selected",
+                         dict(names=sel, report_path=rpath, train_rows=train_rows, workers=cpus), cpu, dry_run=dry_run)
 
 
 if __name__ == "__main__":
     import sys
     if sys.argv[1:2] == ["encode"]:
         dry = sys.argv[2:3] != ["submit"]
-        job = submit_encode(dry_run=dry)
+        tag = sys.argv[3] if len(sys.argv) > 3 else "sel3"
+        names = sys.argv[4].split(",") if len(sys.argv) > 4 else None
+        job = submit_encode(dry_run=dry, names=names, tag=tag)
         if job is not None:
-            print("encode-sel3", job.id, job.run_id, job.log, flush=True)
+            print(f"encode-{tag}", job.id, job.run_id, job.log, flush=True)
         raise SystemExit(0)
     dry = sys.argv[1:2] != ["submit"]
     suite = sys.argv[2] if len(sys.argv) > 2 else "base"
