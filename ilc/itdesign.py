@@ -93,21 +93,37 @@ CROSSOVER_CANDIDATES = (
     ),
 )
 
+CLEAN_SIMP_CANDIDATES = (
+    dict(name="pm1024-kl-0p5", w_m=-0.5, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS1 + 0.5 k)"),
+    dict(name="pm1024-kl-0p75", w_m=-0.75, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS1 + 0.75 k)"),
+    dict(name="pm1024-kl-1p0", w_m=-1.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS1 + 1.0 k)"),
+    dict(name="pm1024-kl-1p25", w_m=-1.25, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS1 + 1.25 k)"),
+    dict(name="pm1024-kl-1p5", w_m=-1.5, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS1 + 1.5 k)"),
+    dict(name="pm1024-s1bg-3e6", w_m=0.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=3e-6, w_v=0.0, note="min (dS1/B + 3e-6 dK_bg)"),
+    dict(name="pm1024-s1bg-1e5", w_m=0.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=1e-5, w_v=0.0, note="min (dS1/B + 1e-5 dK_bg)"),
+    dict(name="pm1024-s1bg-3e5", w_m=0.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=3e-5, w_v=0.0, note="min (dS1/B + 3e-5 dK_bg)"),
+    dict(name="pm1024-s1br-0p5", w_m=0.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=0.5, w_bg=0.0, w_v=0.0, note="min (dS1/B + 0.5 dBranch)"),
+    dict(name="pm1024-s1br-1p0", w_m=0.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=1.0, w_bg=0.0, w_v=0.0, note="min (dS1/B + 1.0 dBranch)"),
+)
+
+SUITES = {
+    "base": CANDIDATES,
+    "crossover": CROSSOVER_CANDIDATES,
+    "clean_simp": CLEAN_SIMP_CANDIDATES,
+}
+
 _STATE = {}
 
 
 def predict_d6(row: dict) -> dict:
-    h1_600 = row["H1_bpb_100k"] - 0.011
-    gap_600 = row["Gap1_32k_100k"] * 3.05
-    lc = 0.889239 + 0.055758 * row["H0_bpb"] + 0.094038 * h1_600 + 0.075270 * row["c_T"]
-    de_2v = 0.059722 + 0.019598 * row["branch_1p2"] + 1.007411 * gap_600
-    de_3v = 0.046830 + 2.1e-5 * row["V_eff_32k_d384"] + 0.010888 * row["branch_1p2"] + 2.100025 * gap_600
+    h1_600 = row["H1_bpb_100k"] - 0.0105
+    gap_600 = row["Gap1_32k_100k"] + 0.0105
+    lc_inv = 1.224912 + 0.042350 * row["H0_bpb"] + 0.081390 * h1_600 - 0.185880 / row["c_T"]
+    de_3v = 0.045520 + 0.000027 * row["V_eff_32k_d384"] + 0.008785 * row["branch_1p2"] + 2.260539 * gap_600
     return dict(
-        pred_L_comp=round(lc, 5),
-        pred_Delta_2v=round(de_2v, 5),
-        pred_Delta_3v=round(de_3v, 5),
-        pred_L_data_2v=round(lc + de_2v, 5),
-        pred_L_data_3v=round(lc + de_3v, 5),
+        pred_L_comp_8tok=round(lc_inv, 5),
+        pred_Delta_8tok=round(de_3v, 5),
+        pred_L_data_8tok=round(lc_inv + de_3v, 5),
     )
 
 
@@ -187,7 +203,7 @@ def explore_candidates(
     suite: str = "base",
     run_id: str = "",
 ) -> dict:
-    specs = CANDIDATES if suite == "base" else CROSSOVER_CANDIDATES
+    specs = SUITES[suite]
     score_name = "candidates_scorecard.json" if suite == "base" else f"{suite}_scorecard.json"
     t0 = time.time()
     out = Path(out_dir).expanduser()
@@ -263,11 +279,15 @@ def explore_candidates(
                 branch_1p2=(2.0 ** (ct * H_REF)) / ct,
                 val_bg_oov=kn["val_bg_oov_rate"],
                 rare_merges_lt100=int(np.sum((c[256:] > 0) & (c[256:] < 100))),
+                dead_merges=int(np.sum(c[256:] == 0)),
+                active_ge1k=int(np.sum(c[256:] >= 1000)),
+                raw_byte_pct=round(float(c[:256].sum() / n * 100.0), 1),
                 types_used=int((c > 0).sum()),
             )
         bg32 = _bg_counts(tr_t, tr_o, 32_000)
         r32, r100 = by_n["32000"], by_n[str(profile_rows)]
         gap_32_100 = r32["H1_bpb"] - r100["H1_bpb"]
+        mpieces = tok.pieces[SPECIALS + 256:]
         row = dict(
             name=nm,
             note=s["note"],
@@ -285,15 +305,23 @@ def explore_candidates(
             val_bg_oov_32k=r32["val_bg_oov"],
             dist_bg_32k=int((bg32 > 0).sum()),
             rare_merges_32k=r32["rare_merges_lt100"],
+            dead_merges_32k=r32["dead_merges"],
+            active_ge1k_32k=r32["active_ge1k"],
+            raw_byte_pct_32k=r32["raw_byte_pct"],
+            ascii_merges=sum(1 for x in mpieces if all(32 <= ch < 127 for ch in x)),
+            lead_sp=sum(1 for x in mpieces if x.startswith(b" ")),
+            trail_sp=sum(1 for x in mpieces if x.endswith(b" ")),
+            mid_sp=sum(1 for x in mpieces if b" " in x[1:-1]),
             mean_tok=float(np.diff(tr_o).mean()),
-            top15=[tok.pieces[SPECIALS + 256 + i].decode("latin1") for i in range(15)],
+            top15=[x.decode("latin1") for x in mpieces[:15]],
         )
         row.update(predict_d6(row))
         rows.append(row)
-        print(f"{nm:20s} c_T={row['c_T']:.3f} H0/cT={row['H0_bpb']:.3f} H1={row['H1_bpb_100k']:.3f} "
-              f"Gap1(32,100)={row['Gap1_32k_100k']:.4f} oov={row['val_bg_oov_32k']:.5f} "
-              f"Veff={row['V_eff_32k_d384']:5.1f} rare={row['rare_merges_32k']:3d} "
-              f"-> pred Lc={row['pred_L_comp']:.4f} Ld2={row['pred_L_data_2v']:.4f} Ld3={row['pred_L_data_3v']:.4f}",
+        print(f"{nm:18s} c_T={row['c_T']:.3f} H0/cT={row['H0_bpb']:.3f} H1={row['H1_bpb_100k']:.3f} "
+              f"Gap1={row['Gap1_32k_100k']:.4f} Veff={row['V_eff_32k_d384']:5.1f} "
+              f"minFW={row['min_fw_cnt']:4d} ge1k={row['active_ge1k_32k']:3d} dead={row['dead_merges_32k']:3d} "
+              f"rawB={row['raw_byte_pct_32k']:4.1f}% ascii={row['ascii_merges']:3d} sp=({row['lead_sp']},{row['trail_sp']},{row['mid_sp']}) "
+              f"-> pred Lc={row['pred_L_comp_8tok']:.4f} De={row['pred_Delta_8tok']:.4f} Ld={row['pred_L_data_8tok']:.4f}",
               flush=True)
 
     payload = dict(sample_mb=sample_mb, profile_rows=profile_rows, suite=suite, rows=rows, elapsed_s=round(time.time() - t0, 1))
