@@ -106,10 +106,22 @@ CLEAN_SIMP_CANDIDATES = (
     dict(name="pm1024-s1br-1p0", w_m=0.0, w_s=0.0, w_s1=1.0, w_ct=0.0, w_br=1.0, w_bg=0.0, w_v=0.0, note="min (dS1/B + 1.0 dBranch)"),
 )
 
+CLEAN_JOINT_CANDIDATES = (
+    dict(name="pm1024-jkl-2p5", w_m=-2.5, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS + dS1 + 2.5 k)"),
+    dict(name="pm1024-jkl-3p0", w_m=-3.0, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS + dS1 + 3.0 k)"),
+    dict(name="pm1024-jkl-3p5", w_m=-3.5, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS + dS1 + 3.5 k)"),
+    dict(name="pm1024-jkl-4p0", w_m=-4.0, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS + dS1 + 4.0 k)"),
+    dict(name="pm1024-jkl-4p5", w_m=-4.5, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=0.0, w_v=0.0, note="min (dS + dS1 + 4.5 k)"),
+    dict(name="pm1024-jbg-3e6", w_m=0.0, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=3e-6, w_v=0.0, note="min ((dS + dS1)/B + 3e-6 dK_bg)"),
+    dict(name="pm1024-jbg-1e5", w_m=0.0, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=1e-5, w_v=0.0, note="min ((dS + dS1)/B + 1e-5 dK_bg)"),
+    dict(name="pm1024-jbg-2e5", w_m=0.0, w_s=1.0, w_s1=1.0, w_ct=0.0, w_br=0.0, w_bg=2e-5, w_v=0.0, note="min ((dS + dS1)/B + 2e-5 dK_bg)"),
+)
+
 SUITES = {
     "base": CANDIDATES,
     "crossover": CROSSOVER_CANDIDATES,
     "clean_simp": CLEAN_SIMP_CANDIDATES,
+    "clean_joint": CLEAN_JOINT_CANDIDATES,
 }
 
 _STATE = {}
