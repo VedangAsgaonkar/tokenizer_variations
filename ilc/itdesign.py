@@ -456,8 +456,95 @@ def submit_encode(dry_run=True, train_rows=600_000, names=None, tag="sel3", cpus
                          dict(names=sel, report_path=rpath, train_rows=train_rows, workers=cpus), cpu, dry_run=dry_run)
 
 
+def resolve_tok_path(name: str) -> str:
+    for d in (f"{OUT_DIR}/tokenizers", f"{ROOT}/puremerge/tokenizers"):
+        p = Path(d).expanduser() / f"{name}.json"
+        if p.exists():
+            return str(p)
+    raise FileNotFoundError(f"tokenizer json not found for {name}")
+
+
+def encode_r2m(
+    names: list = ("pm1024-bpe", "pm1024-it-s1only", "pm1024-jbg-2e5"),
+    out_root: str = DATA,
+    train_rows: int = 2_000_000,
+    suffix: str = "r2m",
+    workers: int = 16,
+    run_id: str = "",
+) -> dict:
+    t0 = time.time()
+    tok_paths = [resolve_tok_path(nm) for nm in names]
+    base_root = Path(out_root).expanduser() / BASE_NAME
+    print(dict(run_id=run_id, node=os.uname().nodename, names=list(names), train_rows=train_rows, suffix=suffix), flush=True)
+
+    metas = {}
+    for split, nrows, chunk in (("val", None, 100), ("train", train_rows, 10_000)):
+        src = base_root / split
+        offs = np.load(src / "offsets.npy", mmap_mode="r")
+        n = len(offs) - 1 if nrows is None else min(nrows, len(offs) - 1)
+        spans = [(s, min(s + chunk, n)) for s in range(0, n, chunk)]
+        parts = {nm: [] for nm in names}
+        lens_parts = {nm: [] for nm in names}
+        rb_parts = []
+        with get_context("fork").Pool(min(workers, len(spans)), initializer=encode_worker_init,
+                                      initargs=(tok_paths, str(src))) as pool:
+            for k, (_, out_map, rb) in enumerate(pool.imap(encode_chunk, spans)):
+                rb_parts.append(rb)
+                for nm, (t_arr, l_arr) in out_map.items():
+                    parts[nm].append(t_arr)
+                    lens_parts[nm].append(l_arr)
+                if split == "train" and ((k + 1) % 20 == 0 or k + 1 == len(spans)):
+                    print(dict(split=split, chunk=k + 1, of=len(spans), elapsed_s=round(time.time() - t0, 1)), flush=True)
+        rbytes = np.concatenate(rb_parts)
+        extra = dict(data_seed=None, source_rows="all") if split == "val" else dict(
+            data_seed=42, source_rows=f"first {n} rows of {BASE_NAME}/train")
+        for nm, tp in zip(names, tok_paths):
+            l_all = np.concatenate(lens_parts[nm])
+            out_dir = Path(out_root).expanduser() / f"{nm}_ctx{SEQ_LEN}_{suffix}" / split
+            meta = dict(
+                pad_multiple=128, pad_id=PAD, bos_id=BOS, eos_id=EOS,
+                git_commit=git_commit(), created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                roundtrip_mismatches=0, retokenized=True, source_dataset=str(src),
+                vocab_size=VOCAB, tag=f"{nm}_{suffix}", tokenizer=Path(tp).name, tokenizer_sha256=sha256(Path(tp)),
+                **extra,
+            )
+            m = write_split(out_dir, parts[nm], l_all, rbytes, meta)
+            metas[f"{nm}/{split}"] = dict(num_sequences=m["num_sequences"], num_tokens=m["num_tokens"],
+                                          total_bytes=m["total_bytes"], mean_len=m["lengths"]["mean"])
+        print(dict(written_split=split, rows=n, elapsed_s=round(time.time() - t0, 1)), flush=True)
+
+    for nm in names:
+        old_dir = Path(out_root).expanduser() / f"{nm}_ctx{SEQ_LEN}" / "train"
+        new_dir = Path(out_root).expanduser() / f"{nm}_ctx{SEQ_LEN}_{suffix}" / "train"
+        if old_dir.exists():
+            oo = np.load(old_dir / "offsets.npy")
+            no = np.load(new_dir / "offsets.npy")
+            k = len(oo) - 1
+            assert np.array_equal(oo, no[:k + 1]), f"{nm}: offsets prefix mismatch"
+            ot = np.memmap(old_dir / "tokens.bin", dtype=np.uint16, mode="r")
+            nt = np.memmap(new_dir / "tokens.bin", dtype=np.uint16, mode="r")
+            assert np.array_equal(ot, nt[:len(ot)]), f"{nm}: tokens prefix mismatch"
+            print(dict(verified_prefix_identity=nm, rows=k, tokens=len(ot)), flush=True)
+
+    return dict(metas=metas, elapsed_s=round(time.time() - t0, 1))
+
+
+def submit_encode_r2m(dry_run=True, train_rows=2_000_000, names=None, suffix="r2m", cpus=16):
+    sel = ["pm1024-bpe", "pm1024-it-s1only", "pm1024-jbg-2e5"] if names is None else list(names)
+    cpu = dataclasses.replace(CPU_RAMBO, nodelist=None, exclude=CPU_EXCLUDE, time="02:00:00", mem="64G",
+                              cpus_per_task=cpus)
+    return submit_target("itdesign", f"encode-{suffix}-{train_rows}", "ilc.itdesign:encode_r2m",
+                         dict(names=sel, train_rows=train_rows, suffix=suffix, workers=cpus), cpu, dry_run=dry_run)
+
+
 if __name__ == "__main__":
     import sys
+    if sys.argv[1:2] == ["encode-r2m"]:
+        dry = sys.argv[2:3] != ["submit"]
+        job = submit_encode_r2m(dry_run=dry)
+        if job is not None:
+            print("encode-r2m", job.id, job.run_id, job.log, flush=True)
+        raise SystemExit(0)
     if sys.argv[1:2] == ["encode"]:
         dry = sys.argv[2:3] != ["submit"]
         tag = sys.argv[3] if len(sys.argv) > 3 else "sel3"
