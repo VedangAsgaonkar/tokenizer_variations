@@ -4,7 +4,7 @@ import pickle
 import re
 from pathlib import Path
 
-from ilc.modal_pm import completed_runs, launch_grouped, launch_runs, pull_expt
+from ilc.modal_pm import completed_runs, launch_batch, launch_grouped, pull_expt
 from model_config import depth_model_config
 
 EXPT = "sp4096-it-d8-probe"
@@ -132,7 +132,7 @@ def main():
         items = [
             make_item(args.smoke_tok, 8, "comp1x", 3e-3, 0.3, num_micro_batches=args.mb, stop_at_step=args.smoke_steps),
         ]
-        out = launch_runs(items, f"{EXPT}-smoke", gpu=args.gpu, max_parallel=1, detach=False)
+        out = launch_batch(items, f"{EXPT}-smoke", gpu=args.gpu, max_parallel=1, detach=False)
         print(json.dumps(out, indent=2), flush=True)
     elif args.cmd == "launch":
         pts = stage1_points()
