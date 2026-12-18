@@ -86,12 +86,20 @@ def stage1_points(toks: tuple[str, ...] = TOKS, regimes: tuple[str, ...] = ("e32
     return pts
 
 
-def group_points(pts, mb_map: dict[str, int]):
+def group_points(pts, mb_map: dict[str, int], e32_chunk: int = 0):
     buckets = {}
     for t, d, reg, lr, wd in pts:
         buckets.setdefault((reg, d, t), []).append(make_item(t, d, reg, lr, wd, num_micro_batches=mb_map.get(t, 2)))
     order = sorted(buckets.keys(), key=lambda k: (0 if k[0] == "e32" else 1, -k[1], TOKS.index(k[2]) if k[2] in TOKS else 99))
-    return [buckets[k] for k in order]
+    groups = []
+    for k in order:
+        items = buckets[k]
+        if k[0] == "e32" and e32_chunk > 0 and len(items) > e32_chunk:
+            for i in range(0, len(items), e32_chunk):
+                groups.append(items[i:i + e32_chunk])
+        else:
+            groups.append(items)
+    return groups
 
 
 def main():
@@ -101,6 +109,7 @@ def main():
     p.add_argument("--max-parallel", type=int, default=10)
     p.add_argument("--mb", type=int, default=2)
     p.add_argument("--mb-s1only", type=int, default=0)
+    p.add_argument("--e32-chunk", type=int, default=3)
     p.add_argument("--smoke-steps", type=int, default=30)
     p.add_argument("--smoke-tok", default="sp4096-s1sp1e6-5m")
     p.add_argument("--local-dir", default="")
@@ -113,7 +122,7 @@ def main():
 
     if args.cmd == "list":
         pts = stage1_points()
-        groups = group_points(pts, mb_map)
+        groups = group_points(pts, mb_map, e32_chunk=args.e32_chunk)
         print(f"expt={EXPT} total={len(pts)} groups={len(groups)}")
         for i, g in enumerate(groups):
             print(f"  group {i}: n={len(g)} ds={g[0][1]:26s} ctx={g[0][0]['model_config']['context_length']} mb={g[0][0]['num_micro_batches']} first={g[0][0]['run_name']}")
@@ -136,7 +145,7 @@ def main():
         print(json.dumps(out, indent=2), flush=True)
     elif args.cmd == "launch":
         pts = stage1_points()
-        groups = group_points(pts, mb_map)
+        groups = group_points(pts, mb_map, e32_chunk=args.e32_chunk)
         if args.dry_run:
             print(json.dumps(dict(expt=EXPT, gpu=args.gpu, mb_map=mb_map, groups=[len(g) for g in groups], total=len(pts)), indent=2))
             return
