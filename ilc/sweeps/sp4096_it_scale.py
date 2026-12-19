@@ -8,9 +8,14 @@ from ilc.modal_pm import completed_runs, launch_batch, launch_grouped, pull_expt
 from model_config import depth_model_config
 
 EXPT = "sp4096-it-d8-probe"
+EXPT_STAGE2 = "sp4096-it-stage2"
 TOKS = (
     "sp4096-s1only-5m",
     "sp4096-s1sp5e7-5m",
+    "sp4096-s1sp1e6-5m",
+)
+STAGE2_TOKS = (
+    "sp4096-s1only-5m",
     "sp4096-s1sp1e6-5m",
 )
 VOCAB = 4096
@@ -28,9 +33,26 @@ REGIMES = {
 }
 
 GRIDS = {
+    (4, "comp1x"): ((3e-3, 0.1), (1e-3, 1.0), (3e-3, 0.3), (1e-2, 0.1), (3e-3, 1.0)),
+    (6, "comp1x"): ((3e-3, 0.1), (1e-3, 1.0), (3e-3, 0.3), (1e-2, 0.1), (3e-3, 1.0)),
     (8, "comp1x"): ((3e-3, 0.1), (1e-3, 1.0), (3e-3, 0.3), (1e-2, 0.1), (3e-3, 1.0)),
+    (4, "e4"): ((3e-3, 0.3), (1e-3, 3.0), (3e-3, 1.0), (1e-2, 0.3), (3e-3, 3.0)),
+    (6, "e4"): ((3e-3, 0.3), (1e-3, 3.0), (3e-3, 1.0), (1e-2, 0.3), (3e-3, 3.0)),
+    (8, "e4"): ((3e-3, 0.3), (3e-4, 10.0), (1e-3, 3.0), (3e-3, 1.0), (1e-2, 0.3), (3e-3, 3.0)),
+    (4, "e16"): ((3e-3, 0.3), (1e-3, 3.0), (3e-3, 1.0), (1e-2, 0.3), (3e-2, 0.1), (3e-3, 3.0)),
+    (6, "e16"): ((3e-3, 0.3), (1e-3, 3.0), (3e-3, 1.0), (1e-2, 0.3), (3e-3, 3.0)),
+    (8, "e16"): ((3e-3, 1.0), (1e-3, 10.0), (3e-3, 3.0), (1e-2, 1.0), (3e-3, 10.0)),
+    (4, "e32"): ((3e-3, 0.3), (1e-3, 3.0), (3e-3, 1.0), (1e-2, 0.3), (3e-2, 0.1), (3e-3, 3.0)),
+    (6, "e32"): ((3e-3, 1.0), (3e-3, 3.0), (1e-2, 1.0), (3e-2, 0.3), (1e-1, 0.1), (3e-3, 10.0)),
     (8, "e32"): ((3e-3, 1.0), (1e-3, 10.0), (3e-3, 3.0), (1e-2, 1.0), (3e-3, 10.0)),
 }
+
+STAGE2_CELLS = (
+    (4, "comp1x"), (6, "comp1x"),
+    (4, "e32"), (6, "e32"),
+    (4, "e16"), (6, "e16"), (8, "e16"),
+    (4, "e4"), (6, "e4"), (8, "e4"),
+)
 
 RUN_RE = re.compile(
     r"^(sp4096-[a-z0-9-]+)-d(\d+)-b(\d+)-(comp1x|e\d+)-lr([0-9.e-]+)-wd([0-9.e-]+)$"
@@ -86,6 +108,61 @@ def stage1_points(toks: tuple[str, ...] = TOKS, regimes: tuple[str, ...] = ("e32
     return pts
 
 
+def stage2_points(toks: tuple[str, ...] = STAGE2_TOKS):
+    pts = []
+    for d, reg in STAGE2_CELLS:
+        for t in toks:
+            for lr, wd in GRIDS[(d, reg)]:
+                pts.append((t, d, reg, lr, wd))
+    return pts
+
+
+def est_minutes(tok: str, depth: int, regime: str) -> float:
+    base_d8 = {
+        ("sp4096-s1only-5m", "comp1x"): 21.3,
+        ("sp4096-s1only-5m", "e32"): 38.2,
+        ("sp4096-s1only-5m", "e16"): 19.1,
+        ("sp4096-s1only-5m", "e4"): 4.8,
+        ("sp4096-s1sp1e6-5m", "comp1x"): 30.3,
+        ("sp4096-s1sp1e6-5m", "e32"): 54.2,
+        ("sp4096-s1sp1e6-5m", "e16"): 27.1,
+        ("sp4096-s1sp1e6-5m", "e4"): 6.8,
+    }
+    scale = {4: 0.32, 5: 0.44, 6: 0.58, 7: 0.78, 8: 1.00}[depth]
+    return base_d8.get((tok, regime), 30.0) * scale
+
+
+def stage2_mb(tok: str, depth: int, default_mb: int, mb_s1only: int) -> int:
+    if depth <= 6:
+        return 1
+    if tok == "sp4096-s1only-5m" and mb_s1only > 0:
+        return mb_s1only
+    return default_mb
+
+
+def group_stage2(pts, default_mb: int, mb_s1only: int, target_min: float = 125.0):
+    buckets = {}
+    for t, d, reg, lr, wd in pts:
+        mb = stage2_mb(t, d, default_mb, mb_s1only)
+        buckets.setdefault((t, d), []).append((est_minutes(t, d, reg), make_item(t, d, reg, lr, wd, num_micro_batches=mb)))
+    groups = []
+    for key in sorted(buckets.keys(), key=lambda k: (-k[1], STAGE2_TOKS.index(k[0]) if k[0] in STAGE2_TOKS else 99)):
+        entries = sorted(buckets[key], key=lambda x: -x[0])
+        tot = sum(x[0] for x in entries)
+        k_bins = max(1, round(tot / target_min))
+        bins = [[] for _ in range(k_bins)]
+        loads = [0.0] * k_bins
+        for w, item in entries:
+            j = min(range(k_bins), key=lambda idx: loads[idx])
+            bins[j].append(item)
+            loads[j] += w
+        for b, ld in sorted(zip(bins, loads), key=lambda x: -x[1]):
+            if b:
+                groups.append((ld, b))
+    groups.sort(key=lambda x: -x[0])
+    return [g for _, g in groups], [ld for ld, _ in groups]
+
+
 def group_points(pts, mb_map: dict[str, int], e32_chunk: int = 0):
     buckets = {}
     for t, d, reg, lr, wd in pts:
@@ -105,11 +182,13 @@ def group_points(pts, mb_map: dict[str, int], e32_chunk: int = 0):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("cmd", choices=["list", "status", "smoke", "launch", "pull"])
+    p.add_argument("--stage", type=int, default=1, choices=[1, 2])
     p.add_argument("--gpu", default="A100-40GB")
     p.add_argument("--max-parallel", type=int, default=10)
     p.add_argument("--mb", type=int, default=2)
-    p.add_argument("--mb-s1only", type=int, default=0)
+    p.add_argument("--mb-s1only", type=int, default=1)
     p.add_argument("--e32-chunk", type=int, default=3)
+    p.add_argument("--target-min", type=float, default=130.0)
     p.add_argument("--smoke-steps", type=int, default=30)
     p.add_argument("--smoke-tok", default="sp4096-s1sp1e6-5m")
     p.add_argument("--local-dir", default="")
@@ -120,23 +199,30 @@ def main():
     if args.mb_s1only > 0:
         mb_map["sp4096-s1only-5m"] = args.mb_s1only
 
-    if args.cmd == "list":
+    expt = EXPT if args.stage == 1 else EXPT_STAGE2
+    if args.stage == 1:
         pts = stage1_points()
         groups = group_points(pts, mb_map, e32_chunk=args.e32_chunk)
-        print(f"expt={EXPT} total={len(pts)} groups={len(groups)}")
-        for i, g in enumerate(groups):
-            print(f"  group {i}: n={len(g)} ds={g[0][1]:26s} ctx={g[0][0]['model_config']['context_length']} mb={g[0][0]['num_micro_batches']} first={g[0][0]['run_name']}")
+        loads = [0.0] * len(groups)
+    else:
+        pts = stage2_points()
+        groups, loads = group_stage2(pts, args.mb, args.mb_s1only, target_min=args.target_min)
+
+    if args.cmd == "list":
+        print(f"expt={expt} stage={args.stage} total={len(pts)} groups={len(groups)} est_gpu_h={sum(loads)/60:.2f}")
+        for i, (g, ld) in enumerate(zip(groups, loads)):
+            print(f"  group {i:2d}: n={len(g):2d} est={ld:5.1f}m ds={g[0][1]:26s} d={g[0][0]['model_config']['num_hidden_layers']} ctx={g[0][0]['model_config']['context_length']} mb={g[0][0]['num_micro_batches']} first={g[0][0]['run_name']}")
     elif args.cmd == "status":
-        done = sorted(completed_runs(EXPT))
-        target = {run_name(*pt) for pt in stage1_points()}
+        done = sorted(completed_runs(expt))
+        target = {run_name(*pt) for pt in pts}
         by_tr = {}
         for r in done:
             m = RUN_RE.match(r)
             if m:
-                k = f"{m.group(1)}/{m.group(4)}"
+                k = f"{m.group(1)}/d{m.group(2)}/{m.group(4)}"
                 by_tr[k] = by_tr.get(k, 0) + 1
-        print(json.dumps(dict(expt=EXPT, total_done=len(done), stage1_done=len(target & set(done)),
-                              stage1_total=len(target), by_tok_regime=dict(sorted(by_tr.items()))), indent=2))
+        print(json.dumps(dict(expt=expt, stage=args.stage, total_done=len(done), target_done=len(target & set(done)),
+                              target_total=len(target), by_cell=dict(sorted(by_tr.items()))), indent=2))
     elif args.cmd == "smoke":
         items = [
             make_item(args.smoke_tok, 8, "comp1x", 3e-3, 0.3, num_micro_batches=args.mb, stop_at_step=args.smoke_steps),
@@ -144,17 +230,16 @@ def main():
         out = launch_batch(items, f"{EXPT}-smoke", gpu=args.gpu, max_parallel=1, detach=False)
         print(json.dumps(out, indent=2), flush=True)
     elif args.cmd == "launch":
-        pts = stage1_points()
-        groups = group_points(pts, mb_map, e32_chunk=args.e32_chunk)
         if args.dry_run:
-            print(json.dumps(dict(expt=EXPT, gpu=args.gpu, mb_map=mb_map, groups=[len(g) for g in groups], total=len(pts)), indent=2))
+            print(json.dumps(dict(expt=expt, stage=args.stage, gpu=args.gpu, groups=[len(g) for g in groups],
+                                  est_min=[round(x, 1) for x in loads], total=len(pts)), indent=2))
             return
-        out = launch_grouped(groups, EXPT, gpu=args.gpu, max_parallel=args.max_parallel, detach=True)
+        out = launch_grouped(groups, expt, gpu=args.gpu, max_parallel=args.max_parallel, detach=True)
         print(json.dumps(out, indent=2), flush=True)
     elif args.cmd == "pull":
         if not args.local_dir:
             raise SystemExit("--local-dir required")
-        pull_expt(EXPT, args.local_dir)
+        pull_expt(expt, args.local_dir)
 
 
 if __name__ == "__main__":
