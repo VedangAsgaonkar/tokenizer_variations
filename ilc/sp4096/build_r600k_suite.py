@@ -1,0 +1,108 @@
+import json
+import sys
+import time
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+
+from ilc.retokenize import (
+    BOS, EOS, PAD, byte_ids, exact_processor, git_commit, piece_bytes, row_segments, sha256, split_valid, write_split,
+)
+from ilc.tok4096 import SP4096_MODEL, source_rows
+
+OUT_ROOT = Path("/dfs/user/vedanga/assignments/tokenizer_variations/data")
+STATE = {}
+
+
+def init_worker(model_path):
+    STATE["table0"] = piece_bytes(exact_processor(SP4096_MODEL))
+    sp = exact_processor(Path(model_path))
+    STATE["sp"] = sp
+    STATE["vocab"] = sp.get_piece_size()
+    STATE["tbl"] = piece_bytes(sp)
+    STATE["bids"] = byte_ids(sp)
+
+
+def work_chunk(span):
+    start, stop = span
+    rows = STATE["rows"][start:stop]
+    tbl0 = STATE["table0"]
+    sp, tbl, bids, vocab = STATE["sp"], STATE["tbl"], STATE["bids"], STATE["vocab"]
+    toks, lens = [], []
+    edges = 0
+    nbytes = np.empty(len(rows), dtype=np.int64)
+    for k, row in enumerate(rows):
+        ids = row.tolist()
+        assert ids[0] == BOS
+        segs = row_segments(ids, tbl0)
+        nbytes[k] = sum(map(len, segs))
+        enc = [BOS]
+        for si, seg in enumerate(segs):
+            if si:
+                enc.append(EOS)
+            head, mid, tail = split_valid(seg)
+            edges += bool(head) + bool(tail)
+            enc.extend(bids[b] for b in head)
+            if mid:
+                enc.extend(sp.encode(mid.decode("utf-8")))
+            enc.extend(bids[b] for b in tail)
+        if max(enc) >= vocab or row_segments(enc, tbl) != segs:
+            raise RuntimeError(f"row {start + k} roundtrip mismatch")
+        toks.append(np.asarray(enc, dtype=np.uint16))
+        lens.append(len(enc))
+    return start, np.concatenate(toks), np.asarray(lens, dtype=np.int64), nbytes, edges
+
+
+def build_one(model_path: Path, tag: str, workers: int):
+    ds_root = OUT_ROOT / f"{tag}_r600k"
+    if (ds_root / "train/metadata.json").exists() and (ds_root / "val/metadata.json").exists():
+        print(f"SKIP {tag}_r600k (exists)", flush=True)
+        return
+    t0 = time.time()
+    vocab = exact_processor(model_path).get_piece_size()
+    for split, n_rows, chunk, extra in (
+        ("val", None, 50, dict(data_seed=None, source_rows="all")),
+        ("train", 600_000, 4000, dict(data_seed=42, source_rows="first 600000 rows of sp4096/train (= global_shuffle_prefix seed=42)")),
+    ):
+        rows, row_bytes, src = source_rows(split, n_rows)
+        STATE["rows"] = rows
+        spans = [(s, min(s + chunk, len(rows))) for s in range(0, len(rows), chunk)]
+        parts, lengths = [], []
+        nbytes = np.empty(len(rows), dtype=np.int64)
+        edges = 0
+        with get_context("fork").Pool(workers, initializer=init_worker, initargs=(str(model_path),)) as pool:
+            for start, t_arr, l_arr, nb, e in pool.imap(work_chunk, spans):
+                nbytes[start:start + len(nb)] = nb
+                parts.append(t_arr)
+                lengths.append(l_arr)
+                edges += e
+        assert np.array_equal(nbytes, row_bytes)
+        meta = dict(
+            pad_multiple=128, pad_id=PAD, bos_id=BOS, eos_id=EOS,
+            git_commit=git_commit(), created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            roundtrip_mismatches=0, retokenized=True,
+            source_dataset=str(src), source_tokenizer=SP4096_MODEL.name,
+            source_tokenizer_sha256=sha256(SP4096_MODEL), vocab_size=vocab,
+            tag=tag, tokenizer=model_path.name, tokenizer_sha256=sha256(model_path),
+            partial_utf8_edges=edges, **extra,
+        )
+        meta = write_split(ds_root / split, parts, np.concatenate(lengths), nbytes, meta)
+        print(dict(
+            split=split, tag=tag, vocab=vocab, seq_len=meta["seq_len"],
+            num_sequences=meta["num_sequences"], num_tokens=meta["num_tokens"],
+            bpt=round(int(nbytes.sum()) / meta["num_tokens"], 4),
+        ), flush=True)
+    print(f"BUILT {tag}_r600k in {round(time.time() - t0, 1)}s", flush=True)
+
+
+def main():
+    workers = int(sys.argv[1])
+    pairs = sys.argv[2:]
+    for spec in pairs:
+        tag, mpath = spec.split("::", 1)
+        build_one(Path(mpath), tag, workers)
+
+
+if __name__ == "__main__":
+    main()
