@@ -1,6 +1,8 @@
 import gzip
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -34,6 +36,9 @@ SP16384_MODEL = TOK_DIR / "fineweb_16384_bpe.model"
 FINEWEB_5M_GZ = Path("/dfs/user/vedanga/assignments/tokenizer_variations/fineweb/fineweb_5m_docs.txt.gz")
 MODELS_DIR = TASK_DIR / "results/sp_vocab_stage1/models"
 DATA_DIR = TASK_DIR / "data/sp_vocab_stage1"
+R01_TRAIN_BIN = TASK_DIR / "results/sp4096_bpe_r01/sp4096_train_bpe_r01_fast"
+R01_GRAPH_PATH = TASK_DIR / "results/sp4096_full/graph_5m_min2.bin"
+R01_SPEC_PATH = TASK_DIR / "results/sp4096_full/base_spec.txt"
 EXPT_NAME = "sp-vocab-stage1"
 
 STAGE1_SPECS = (
@@ -338,12 +343,177 @@ def launch_modal_stage1(
     return out
 
 
+def _fmt_d(d: float) -> str:
+    s = f"{d:.3e}"
+    mant, exp = s.split("e")
+    mant = mant.rstrip("0").rstrip(".").replace(".", "p")
+    return f"D{mant}e{int(exp)}"
+
+
+def _run_rdbpe_batch(d_values: list[float], work_dir: Path, per_job_threads: int, base_proto, chars: list[str]) -> list[dict]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    n_base = 4 + 256 + len(chars)
+    procs = []
+    for d in d_values:
+        nm = f"bpe-r01-{_fmt_d(d)}"
+        tsv = work_dir / f"{nm}.merges.tsv"
+        log_p = work_dir / f"{nm}.train.log"
+        lf = log_p.open("w")
+        p = subprocess.Popen(
+            [
+                str(R01_TRAIN_BIN), str(R01_GRAPH_PATH), str(R01_SPEC_PATH), str(tsv),
+                "2048", "4096", f"{d:.6e}", "0.5", "12.0", "1.0", "2.0", "1", str(per_job_threads),
+            ],
+            stdout=lf, stderr=subprocess.STDOUT,
+        )
+        procs.append((d, nm, tsv, log_p, p, lf, time.time()))
+    out = []
+    for d, nm, tsv, log_p, p, lf, ts in procs:
+        rc = p.wait()
+        lf.close()
+        if rc != 0:
+            raise RuntimeError(f"{nm} failed with rc={rc}: {log_p.read_text()[-500:]}")
+        pcs = ["<pad>", "<s>", "</s>", "<unk>"] + [f"<0x{b:02X}>" for b in range(256)] + list(chars)
+        merged = []
+        for line in tsv.read_text().splitlines():
+            a_s, b_s, _, _ = line.split("\t")
+            pc = pcs[int(a_s)] + pcs[int(b_s)]
+            pcs.append(pc)
+            merged.append(pc)
+        v_star = n_base + len(merged)
+        mpath = work_dir / f"{nm}.model"
+        from ilc.sp4096.build_bpe_r01_suite import write_sp_model
+        write_sp_model(base_proto, chars, merged, mpath)
+        rec = dict(name=nm, D=float(d), V_star=v_star, merges=len(merged), model=str(mpath), elapsed_s=round(time.time() - ts, 1))
+        print(dict(rdbpe_cand=rec), flush=True)
+        out.append(rec)
+    return out
+
+
+def _interp_d(results: list[dict], target_v: int, n_base: int) -> float:
+    sr = sorted(results, key=lambda r: r["D"])
+    lo = [r for r in sr if r["V_star"] <= target_v]
+    hi = [r for r in sr if r["V_star"] >= target_v]
+    if lo and hi:
+        r0, r1 = lo[-1], hi[0]
+        if r0["D"] == r1["D"]:
+            return r0["D"]
+    elif len(sr) >= 2:
+        r0, r1 = (sr[-2], sr[-1]) if not hi else (sr[0], sr[1])
+    else:
+        return sr[0]["D"]
+    m0 = max(1, r0["V_star"] - n_base)
+    m1 = max(1, r1["V_star"] - n_base)
+    mt = max(1, target_v - n_base)
+    if m0 == m1:
+        return math.sqrt(r0["D"] * r1["D"])
+    frac = (math.log(mt) - math.log(m0)) / (math.log(m1) - math.log(m0))
+    frac = max(-1.5, min(2.5, frac))
+    return math.exp(math.log(r0["D"]) + frac * (math.log(r1["D"]) - math.log(r0["D"])))
+
+
+def build_rdbpe512_job(
+    out_models_dir: str = str(MODELS_DIR),
+    out_data_dir: str = str(DATA_DIR),
+    total_threads: int = 64,
+    target_v: int = 512,
+):
+    from ilc.sp4096.build_bpe_r01_suite import load_base
+    models_dir = Path(out_models_dir)
+    data_dir = Path(out_data_dir)
+    work_dir = models_dir / "rdbpe512_calib"
+    base_proto, chars = load_base()
+    n_base = 4 + 256 + len(chars)
+
+    d_round1 = [1.0e5, 1.8e5, 2.8e5, 4.5e5]
+    results = _run_rdbpe_batch(d_round1, work_dir, max(1, total_threads // len(d_round1)), base_proto, chars)
+    best = min(results, key=lambda r: abs(r["V_star"] - target_v))
+    if abs(best["V_star"] - target_v) > 3:
+        d_est = _interp_d(results, target_v, n_base)
+        seen = {round(r["D"], 1) for r in results}
+        d_round2 = []
+        for mult in (0.92, 1.0, 1.08):
+            dc = float(f"{d_est * mult:.3g}")
+            if round(dc, 1) not in seen and dc > 0:
+                seen.add(round(dc, 1))
+                d_round2.append(dc)
+        if d_round2:
+            results.extend(_run_rdbpe_batch(d_round2, work_dir, max(1, total_threads // len(d_round2)), base_proto, chars))
+            best = min(results, key=lambda r: abs(r["V_star"] - target_v))
+
+    dst_named = models_dir / f"{best['name']}.model"
+    dst_alias = models_dir / "sp512_r01.model"
+    shutil.copy2(best["model"], dst_named)
+    shutil.copy2(best["model"], dst_alias)
+    calib_path = models_dir / "rdbpe512_calibration.json"
+    calib_path.write_text(json.dumps(dict(target_v=target_v, best=best, named_model=str(dst_named), alias_model=str(dst_alias), candidates=results), indent=2))
+    print(dict(selected=best, saved=str(dst_alias), calib=str(calib_path)), flush=True)
+    retok_r30k(dst_alias, "sp512_r01", data_dir, min(16, total_threads))
+
+
+def launch_modal_rdbpe512(
+    gpu: str = "A100-40GB",
+    expt: str = EXPT_NAME,
+    env_name: str = "cs312-akyar",
+    lr: float = 0.003,
+    wd: float = 3.0,
+):
+    os.environ["MODAL_ENVIRONMENT"] = env_name
+    os.environ["DL_ALCHEMY_MODAL_ENVIRONMENT"] = env_name
+    from ilc.modal_pm import launch_batch
+    from modal_utils import VOLUME_NAME
+
+    tag = "sp512_r01"
+    ds_name = f"{tag}_r30k"
+    local_ds = DATA_DIR / ds_name
+    if not (local_ds / "train/metadata.json").exists():
+        raise FileNotFoundError(local_ds)
+    tr_meta = json.loads((local_ds / "train/metadata.json").read_text())
+    va_meta = json.loads((local_ds / "val/metadata.json").read_text())
+    vocab = int(tr_meta["vocab_size"])
+    ctx = max(int(tr_meta["seq_len"]), int(va_meta["seq_len"]))
+    micro = 4 if ctx > 2816 else 2
+    cfg = dict(depth_model_config(8, vocab_size=vocab, context_length=ctx).to_dict(), name=f"d8-{tag}")
+    ov = dict(
+        model_config=cfg,
+        batch_size=64,
+        eval_batch_size=32,
+        num_train_sequences=30_000,
+        num_epochs=16.0,
+        num_evals=20,
+        learning_rate=float(lr),
+        weight_decay=float(wd),
+        pad_token_id=0,
+        num_micro_batches=micro,
+        torch_compile_mode="default",
+        run_name=f"{tag}-d8-b64-x0.05-e16-lr{_fmt_num(lr)}-wd{_fmt_num(wd)}",
+        latest_checkpoint_frequency=50_000,
+    )
+    remote_path = f"/datasets/pm1024/{ds_name}"
+    subprocess.run(
+        [sys.executable, "-m", "modal", "volume", "put", "--env", env_name, "--force",
+         VOLUME_NAME, str(local_ds), remote_path],
+        check=True,
+    )
+    out = launch_batch([(ov, ds_name)], expt, gpu=gpu, environment_name=env_name, max_parallel=1, detach=True)
+    log_path = TASK_DIR / "results/sp_vocab_stage1/launch_rdbpe512_d8_e16.json"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps(dict(tag=tag, vocab=vocab, ctx=ctx, micro=micro, lr=lr, wd=wd, gpu=gpu, env=env_name, expt=expt, out=out), indent=2))
+    print(json.dumps(dict(saved=str(log_path), launched=len(out["launched"]), skipped=len(out["skipped"]), app=out["app_name"], vocab=vocab, ctx=ctx, micro=micro)), flush=True)
+    return out
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "sp512":
         build_sp512_job()
     elif cmd == "sp64":
         train_sp65536_sp32768_job()
+    elif cmd == "rdbpe512":
+        build_rdbpe512_job()
+    elif cmd == "launch_rdbpe512":
+        gpu = sys.argv[2] if len(sys.argv) > 2 else "A100-40GB"
+        launch_modal_rdbpe512(gpu=gpu)
     elif cmd == "launch":
         vocs = tuple(int(x) for x in sys.argv[2].split(","))
         gpu = sys.argv[3] if len(sys.argv) > 3 else "A100-40GB"
